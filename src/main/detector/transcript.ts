@@ -1,6 +1,7 @@
 import { open, readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type { TranscriptState } from '../../shared/types';
+import { remoteOps, remoteTool, type RemoteCall, type RemoteOp } from './remote';
 
 /** System entries Claude Code writes once a turn has finished. */
 const ENDED_SYSTEM_SUBTYPES = new Set(['stop_hook_summary', 'turn_duration']);
@@ -154,6 +155,10 @@ export interface TranscriptInfo {
   crons: CronJob[];
   /** Job ids deleted with CronDelete in the part that was read. */
   deletedCrons: string[];
+  /** Remote Control schedules and subscriptions made, changed or ended, in order. */
+  remote: RemoteOp[];
+  /** When the newest prompt (a message that starts a turn, not a tool result) was written. */
+  lastPromptAt: number | null;
   /** The last turn ended with an API error (usage limit, overload...): its text. */
   endedWithError: string | null;
 }
@@ -165,17 +170,22 @@ export const emptyTranscriptInfo = (): TranscriptInfo => ({
   waits: [],
   crons: [],
   deletedCrons: [],
+  remote: [],
+  lastPromptAt: null,
   endedWithError: null,
 });
 
 export function analyzeTranscriptLines(lines: readonly string[]): TranscriptInfo {
   const pending = new Map<string, PendingTool>();
+  const remoteCalls = new Map<string, RemoteCall>();
+  const remote: RemoteOp[] = [];
   const cronCalls = new Map<string, { cron: string; at: number | null }>();
   const crons = new Map<string, CronJob>();
   const deletedCrons: string[] = [];
   let scheduledWakeAt: number | null = null;
   const waits: TimedWait[] = [];
   let lastError: string | null = null;
+  let lastPromptAt: number | null = null;
   for (const line of lines) {
     const entry = parseEntry(line);
     if (!entry) continue;
@@ -185,13 +195,23 @@ export function analyzeTranscriptLines(lines: readonly string[]): TranscriptInfo
     else if (entry.type === 'user' && entry.isMeta !== true && !blocksOf(entry).some((b) => b.type === 'tool_result')) lastError = null;
     const parsed = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : Number.NaN;
     const at = Number.isFinite(parsed) ? parsed : null;
+    const isPrompt =
+      entry.type === 'user' &&
+      entry.isMeta !== true &&
+      entry.isCompactSummary !== true &&
+      !isInterrupt(entry) &&
+      !blocksOf(entry).some((b) => b.type === 'tool_result');
+    if (isPrompt && at !== null) lastPromptAt = at;
     if (entry.type === 'assistant') {
       for (const block of blocksOf(entry)) {
         if (block.type !== 'tool_use' || typeof block.id !== 'string') continue;
         const name = typeof block.name === 'string' ? block.name : '';
-        const input = (block.input ?? {}) as Record<string, unknown>;
+        const input = (block.input !== null && typeof block.input === 'object' ? block.input : {}) as Record<string, unknown>;
         pending.set(block.id, { id: block.id, name, at });
-        if (name === 'ScheduleWakeup') {
+        const remoteName = remoteTool(name);
+        if (remoteName !== null) {
+          remoteCalls.set(block.id, { tool: remoteName, input, at });
+        } else if (name === 'ScheduleWakeup') {
           const delay = Number(input.delaySeconds);
           if (input.stop === true) scheduledWakeAt = null;
           else if (at !== null && Number.isFinite(delay)) scheduledWakeAt = at + Math.min(3600, Math.max(60, delay)) * 1000;
@@ -209,6 +229,8 @@ export function analyzeTranscriptLines(lines: readonly string[]): TranscriptInfo
       for (const block of blocksOf(entry)) {
         if (block.type !== 'tool_result' || typeof block.tool_use_id !== 'string') continue;
         pending.delete(block.tool_use_id);
+        const remoteCall = remoteCalls.get(block.tool_use_id);
+        if (remoteCall) remote.push(...remoteOps(remoteCall, resultText(block), block.is_error === true, block.tool_use_id));
         const call = cronCalls.get(block.tool_use_id);
         if (call && block.is_error !== true) {
           // "Scheduled recurring job <id> (...)" / "Scheduled one-shot task <id> (...)"
@@ -228,6 +250,8 @@ export function analyzeTranscriptLines(lines: readonly string[]): TranscriptInfo
     waits,
     crons: [...crons.values()],
     deletedCrons,
+    remote,
+    lastPromptAt,
     endedWithError: lastError,
   };
 }

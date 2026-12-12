@@ -333,3 +333,25 @@ test('helper CPU after the turn is limited even when toolStallMinutes is 0', () 
   assert.equal(evaluateSession(input({ status: 'idle', statusUpdatedAt: NOW - 5 * MIN }, { processes: busyHelpers, settings })).verdict, 'background');
   assert.equal(evaluateSession(input({ status: 'idle', statusUpdatedAt: NOW - 30 * MIN }, { processes: busyHelpers, settings })).verdict, 'idle');
 });
+
+test('Remote Control: a PR watch keeps an idle session on for an hour after its last activity', () => {
+  const watching = { prs: ['kwang/gsai#12'], since: NOW - 40 * MIN };
+  const waiting = evaluateSession(input({ status: 'idle' }, { lastActivityAt: NOW - 30 * MIN, watching }));
+  assert.equal(waiting.verdict, 'scheduled');
+  assert.equal(waiting.blocksShutdown, true);
+  assert.match(text(waiting.reason), /^Waiting for CI or reviews on kwang\/gsai#12 until /);
+  // Each event that wakes it moves the hour along; an hour with none means nothing more is coming.
+  assert.equal(evaluateSession(input({ status: 'idle' }, { lastActivityAt: NOW - 61 * MIN, watching: { ...watching, since: NOW - 70 * MIN } })).verdict, 'idle');
+  // "Max silence" above an hour stretches it.
+  const settings = { ...DEFAULT_SETTINGS, stalledMinutes: 90 };
+  assert.equal(evaluateSession(input({ status: 'idle' }, { lastActivityAt: NOW - 61 * MIN, watching, settings })).verdict, 'scheduled');
+  // A webhook (watch_url) is waited for the same way.
+  const hook = evaluateSession(input({ status: 'idle' }, { lastActivityAt: NOW - 5 * MIN, watching: { prs: [], since: NOW - 5 * MIN } }));
+  assert.match(text(hook.reason), /^Waiting for a webhook until /);
+});
+
+test('parseSessionFile reads the Remote Control session id', () => {
+  const file = parseSessionFile(JSON.stringify({ pid: 9844, sessionId: 'ec185145', status: 'busy', entrypoint: 'sdk-cli', bridgeSessionId: 'session_01TPj8' }));
+  assert.equal(file?.bridgeSessionId, 'session_01TPj8');
+  assert.equal(file?.entrypoint, 'sdk-cli');
+});

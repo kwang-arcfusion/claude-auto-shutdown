@@ -25,6 +25,9 @@ With the setting off, closing the window quits the app, unless it is watching. W
 - **Waiting for an answer** (a permission prompt, a question, a plan or an MCP input request; status `waiting`): counts as finished after 5 minutes.
 - **Background commands**: the app waits as long as they show activity (CPU, disk or network I/O, output, new processes). A command that has been quiet for more than 20 minutes counts as stuck. A timed wait (`sleep N`, `Start-Sleep N`, `timeout /t N`) is waited out.
 - **Subagents and workflows** that are still working keep the app waiting. So does a `/loop`, whether it uses ScheduleWakeup or CronCreate, until its next run.
+- **Remote Control** (`claude rc`, or a session driven from the Claude mobile app or claude.ai) runs on this PC and is detected like any other session. On top of that:
+  - a reminder or scheduled task Claude sets for itself (`send_later`, `create_trigger`) keeps the app waiting until it runs;
+  - a PR it watches for CI results and reviews (`subscribe_pr_activity`) keeps it waiting for an hour after the last activity.
 - A session that says `busy` but has been silent for more than 45 minutes, and fits none of the cases above, counts as finished.
 - If the status cannot be read, the PC is never shut down.
 
@@ -37,6 +40,7 @@ Every case, the test that covers it, and the known limits are listed in [docs/de
 - Claude in WSL, or with another `CLAUDE_CONFIG_DIR`, is not seen. You can point "Claude folder" in Settings at one folder at a time.
 - The app reads Claude Code's internal file formats, which can change in an update. It watches for that by itself: a session status it does not know, or a transcript still mid-turn with no status file, keeps the PC on and shows a warning in the window and the log. `npm run detect -- --full` shows everything the detector sees.
 - While watching, the app keeps Windows from sleeping (the screen can still turn off). Closing the lid or pressing the power button still puts the PC to sleep.
+- Shutting down ends Remote Control, since it runs on this PC: the phone can no longer reach it. Press **Stop watching** on nights you want to keep sending work from the phone.
 
 ## Log
 

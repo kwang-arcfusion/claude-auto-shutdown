@@ -238,3 +238,41 @@ test('a polling loop counts as a wait of up to 3 hours from its call', () => {
   ]);
   assert.deepEqual(info.waits, [{ at: Date.parse(t), endsAt: Date.parse(t) + MAX_OPEN_WAIT_SECONDS * 1000 }]);
 });
+
+test('Remote Control tool calls become schedule and watch changes, in order; failed calls change nothing', () => {
+  const t = '2026-12-12T18:00:00.000Z';
+  const at = Date.parse(t);
+  const call = (id: string, tool: string, input: object): string =>
+    line({ type: 'assistant', timestamp: t, message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use', id, name: `mcp__claude-code-remote__${tool}`, input }] } });
+  const result = (id: string, text: string, isError = false): string =>
+    user([{ type: 'tool_result', tool_use_id: id, content: [{ type: 'text', text }], ...(isError ? { is_error: true } : {}) }], { timestamp: t });
+  const info = analyzeTranscriptLines([
+    user('watch the PR and remind me', { timestamp: t }),
+    call('a', 'send_later', { message: 'check CI', delay_minutes: 30 }),
+    result('a', '{"trigger_id":"trig_01Q"}'),
+    call('b', 'subscribe_pr_activity', { owner: 'o', repo: 'r', pullNumber: 3 }),
+    result('b', 'Subscribed.'),
+    call('c', 'send_later', { message: 'x', delay_minutes: 5 }),
+    result('c', 'rate limited', true),
+    call('d', 'delete_trigger', { trigger_id: 'trig_01Q' }),
+    result('d', 'Deleted.'),
+    call('e', 'send_later', { message: 'never answered', delay_minutes: 10 }), // no result yet
+  ]);
+  assert.deepEqual(info.remote, [
+    { op: 'add', wake: { kind: 'once', id: 'trig_01Q', at: at + 30 * 60_000 } },
+    { op: 'add', wake: { kind: 'watch', id: 'pr:o/r#3', since: at, pr: 'o/r#3' } },
+    { op: 'end', id: 'trig_01Q' },
+  ]);
+  assert.equal(info.lastPromptAt, at);
+});
+
+test('lastPromptAt skips tool results, interrupts and meta entries', () => {
+  const at = (m: number): string => new Date(Date.UTC(2026, 11, 12, 18, m)).toISOString();
+  const info = analyzeTranscriptLines([
+    user('first', { timestamp: at(0) }),
+    user([{ type: 'tool_result', tool_use_id: 'x', content: 'ok' }], { timestamp: at(1) }),
+    user('[Request interrupted by user for tool use]', { timestamp: at(2) }),
+    user('<command-name>/clear</command-name>', { timestamp: at(3), isMeta: true }),
+  ]);
+  assert.equal(info.lastPromptAt, Date.parse(at(0)));
+});

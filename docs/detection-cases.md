@@ -4,7 +4,7 @@ How Claude Auto Shutdown decides that Claude Code has finished, case by case, an
 
 ## Sources and overall rule
 
-The facts about Claude Code come from version 2.1.325: its program and real files on Windows. A newer version may change them; see [When Claude Code changes](#when-claude-code-changes).
+The facts about Claude Code come from version 2.1.325 (Remote Control: 2.1.337): its program and real files on Windows. A newer version may change them; see [When Claude Code changes](#when-claude-code-changes).
 
 **The overall rule:** the PC shuts down only after all of these:
 
@@ -52,6 +52,10 @@ Anything the app cannot read keeps the PC on.
 | Workflow (multi-agent run) | Working while its agents write | overnight: long workflow |
 | `/loop` with ScheduleWakeup | Scheduled until the wake-up time + 5 min | overnight: /loop scheduled wake-ups |
 | `/loop` with a fixed interval, or a reminder (CronCreate) | Scheduled until the next run + grace (see below) | overnight: hourly /loop; cron and transcript tests |
+| Remote Control: `claude rc`, or a session driven from the Claude mobile app or claude.ai | Claude runs on this PC and writes the same files (status file with `bridgeSessionId`, entrypoint `sdk-cli`): judged like any other session | detector: Remote Control tests |
+| Remote Control: a permission prompt or question shown on the phone | Status `waiting` (the same code as the desktop app): finished 5 min after it opened | overnight: permission prompt on the phone |
+| Remote Control: a reminder or scheduled task (`send_later`, `create_trigger`) | Scheduled until it runs + grace (see below) | overnight: send_later; hourly scheduled task; tomorrow morning; remote tests |
+| Remote Control: watching a PR (`subscribe_pr_activity`) or a webhook (`watch_url`) | Claude ends its turn and lets CI results and reviews wake it. Scheduled for 60 min after the last activity, or "Max silence" if longer | overnight: watches its PR; detector: PR watch |
 | A process started after the turn ended (e.g. an async hook) | Watched like a command: finished after 20 quiet minutes | detector: async hook |
 | Session moved into a worktree | Follows the transcript copy Claude writes now | overnight and detector: worktree tests |
 | `/clear`, resume, fork | The status file gets the new session id, which the app follows | — (verified in Claude Code) |
@@ -71,6 +75,18 @@ Anything the app cannot read keeps the PC on.
 - A one-shot reminder keeps the PC on until its run plus 5 minutes.
 - A run more than 6 hours ahead does not keep the PC on.
 - Recurring jobs end after 7 days, or when Claude calls CronDelete.
+
+**Remote Control reminders, scheduled tasks and PR watches:**
+
+- They are held in the cloud and wake the session from there, so nothing on this PC shows them. The app reads Claude's tool calls in the transcript and remembers them.
+- A one-shot (`send_later`, or `create_trigger` with `run_once_at`) keeps the PC on until its time plus 15 minutes, or until it arrives as a new message.
+- A recurring task keeps the PC on until its next run plus 35 minutes. Its cron fields are UTC unless they start with `CRON_TZ=<zone>`.
+- These do not keep the PC on:
+  - a run more than 6 hours ahead;
+  - a task for another environment (`environment_id`);
+  - a task fired into a session that is not running on this PC.
+- `delete_trigger`, `update_trigger` with `enabled: false`, `unsubscribe_pr_activity` and `unwatch_url` end them.
+- Each PR event restarts the hour. If Claude does not unsubscribe after the PR merges, the PC stays on for one more hour.
 
 ## When Claude Code changes
 
@@ -97,5 +113,8 @@ The app cannot see these:
 - **One MCP tool call or model response with nothing written for over 45 minutes.** It counts as stuck. Raise "Max silence" if that happens.
 - **Cron expressions with names** (`MON`, `JAN`). They are not read, so they do not keep the PC on.
 - **Claude desktop scheduled tasks**, which are separate from session `/loop` jobs.
+- **Auto-fix in the Claude desktop app.** The desktop app watches the PR itself and wakes the session, and it keeps no record this app can read. So a session waiting there counts as finished. Remote Control's own PR watch is covered.
+- **A PR event that comes more than an hour after the last activity** (a very slow CI run). Raise "Max silence" above 60 minutes if your CI takes longer.
+- **Remote Control after shutdown.** `claude rc` runs on this PC, so shutting down ends it and the phone can no longer reach it. Press Stop watching on nights you want to keep sending work from the phone.
 - **Claude in WSL or with another `CLAUDE_CONFIG_DIR`.** Settings can point at one Claude folder at a time.
 - **Closing the lid or pressing the power button.** The PC still goes to sleep.

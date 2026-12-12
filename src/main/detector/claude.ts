@@ -15,6 +15,7 @@ import {
   type SessionFile,
 } from './session';
 import { nextCronTime } from './cron';
+import { applyRemoteOp, normalizeSessionId, remoteSchedule, remoteWatching, type RemoteWake } from './remote';
 import { emptyTranscriptInfo, latestMtimeUnder, TranscriptInfoCache, TranscriptLocator, type CronJob, type TimedWait, type TranscriptInfo } from './transcript';
 import { classifyDescendants, filetimeToMs, indexProcesses, sessionIdentity, sleepEndsAt } from './tree';
 
@@ -131,6 +132,16 @@ function formatProblem(sessions: readonly SessionInfo[]): Message | null {
 interface Remembered {
   waits: Map<string, TimedWait>;
   crons: Map<string, CronJob>;
+  /** Remote Control scheduled tasks and subscriptions, by trigger id or PR. */
+  remote: Map<string, RemoteWake>;
+}
+
+type Schedule = { nextAt: number; until: number } | null;
+
+/** Two schedules as one: the sooner run, kept on until the later of the two may still start. */
+function earliest(a: Schedule, b: Schedule): Schedule {
+  if (!a || !b) return a ?? b;
+  return { nextAt: Math.min(a.nextAt, b.nextAt), until: Math.max(a.until, b.until) };
 }
 
 function sortSessions(sessions: SessionInfo[]): SessionInfo[] {
@@ -213,7 +224,9 @@ export class ClaudeDetector implements Detector {
       const orphan = await this.transcriptWithoutSession(projectsDir, now, settings, new Set(files.map((f) => f.sessionId)));
       if (orphan !== null) return finish('unknown', [], fileError ?? msg('error.noStatusFile', { session: orphan.slice(0, 8) }), false);
     }
-    const activity = await Promise.all(live.map((f) => this.activityFor(projectsDir, f, now, settings, detectOptions.activeSince)));
+    // Remote Control sessions running here, by cloud id: a scheduled task can fire into one of them.
+    const liveTargets = new Set(live.flatMap((f) => (f.bridgeSessionId ? [normalizeSessionId(f.bridgeSessionId)] : [])));
+    const activity = await Promise.all(live.map((f) => this.activityFor(projectsDir, f, now, settings, liveTargets, detectOptions.activeSince)));
 
     // Cheap pass from files only: one clearly busy session is enough to keep the machine on.
     const cheap = live.map((file, i) => evaluateSession({ file, ...activity[i]!, processes: null, now, settings }));
@@ -307,7 +320,14 @@ export class ClaudeDetector implements Detector {
     return { files, unreadableLive };
   }
 
-  private async activityFor(projectsDir: string, file: SessionFile, now: number, settings: Settings, activeSince?: number): Promise<SessionActivity> {
+  private async activityFor(
+    projectsDir: string,
+    file: SessionFile,
+    now: number,
+    settings: Settings,
+    liveTargets: ReadonlySet<string>,
+    activeSince?: number,
+  ): Promise<SessionActivity> {
     // A session that moved into a worktree can have copies in several project folders; the most
     // recently written one is where Claude is writing now.
     const copies = await this.locator.locateAll(projectsDir, file.sessionId, file.cwd, now);
@@ -322,7 +342,10 @@ export class ClaudeDetector implements Detector {
     }
     const lastActivityAt = maxOf(transcript?.mtimeMs, file.statusUpdatedAt, file.updatedAt, activeSince);
     const memory = this.remember(file.sessionId, info, now);
-    const schedule = this.cronSchedule(memory.crons.values(), now);
+    const schedule = earliest(
+      this.cronSchedule(memory.crons.values(), now),
+      remoteSchedule(memory.remote.values(), now, liveTargets, info.lastPromptAt),
+    );
 
     // The session folder (subagent transcripts, which can number in the hundreds) only matters
     // once the turn is over, or when a busy turn has gone quiet long enough for the silence rule.
@@ -354,6 +377,7 @@ export class ClaudeDetector implements Detector {
       cronUntil: schedule?.until ?? null,
       waits: [...memory.waits.values()],
       stoppedByError: info.endedWithError,
+      watching: remoteWatching(memory.remote.values()),
     };
   }
 
@@ -396,7 +420,7 @@ export class ClaudeDetector implements Detector {
   private remember(sessionId: string, info: TranscriptInfo, now: number): Remembered {
     let memory = this.remembered.get(sessionId);
     if (!memory) {
-      memory = { waits: new Map(), crons: new Map() };
+      memory = { waits: new Map(), crons: new Map(), remote: new Map() };
       this.remembered.set(sessionId, memory);
       if (this.remembered.size > 500) this.remembered.delete(this.remembered.keys().next().value!);
     }
@@ -404,6 +428,9 @@ export class ClaudeDetector implements Detector {
     for (const [key, wait] of memory.waits) if (wait.endsAt < now - 60 * 60_000) memory.waits.delete(key);
     for (const job of info.crons) memory.crons.set(job.id, job);
     for (const id of info.deletedCrons) memory.crons.delete(id);
+    // In transcript order: the part read always runs to the end of the file, so the same ops
+    // come again in the same order and applying them twice changes nothing.
+    for (const op of info.remote) applyRemoteOp(memory.remote, op);
     return memory;
   }
 

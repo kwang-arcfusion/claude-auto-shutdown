@@ -42,6 +42,8 @@ interface FakeSession {
   transcript: string;
   /** Only with status "waiting": "permission prompt", "input needed", ... */
   waitingFor?: string;
+  /** A session under Remote Control (`claude rc`): its cloud session id. */
+  bridgeSessionId?: string;
 }
 
 /** A process Claude started: it keeps cpuShare of a core busy and moves ioPerSec bytes a second. */
@@ -138,6 +140,20 @@ class Night {
     this.touch(transcript);
   }
 
+  /** A session started by `claude rc` (Claude Code 2.1.337): driven from the phone or claude.ai. */
+  openRemote(pid: number, project: string): void {
+    this.open(pid, project);
+    this.sessions.get(pid)!.bridgeSessionId = `session_01Remote${pid}`;
+    this.writeSessionFile(pid);
+  }
+
+  /** A Remote Control tool call (mcp__claude-code-remote__<tool>) and its result. */
+  remoteCall(pid: number, tool: string, input: object, result: string): void {
+    const id = this.callTool(pid, `mcp__claude-code-remote__${tool}`, input);
+    this.toolResult(pid, id, result);
+  }
+
+  /** A new turn: typed by the user, or (Remote Control) a reminder or PR event arriving. */
   prompt(pid: number): void {
     this.setStatus(pid, 'busy');
     this.append(pid, { type: 'user', message: { role: 'user', content: 'continue the task' } });
@@ -419,7 +435,9 @@ class Night {
         ...(s.status === 'waiting' && s.waitingFor ? { waitingFor: s.waitingFor } : {}),
         statusUpdatedAt: s.statusUpdatedAt,
         updatedAt: s.statusUpdatedAt,
-        entrypoint: 'claude-desktop',
+        ...(s.bridgeSessionId
+          ? { entrypoint: 'sdk-cli', version: '2.1.337', bridgeSessionId: s.bridgeSessionId }
+          : { entrypoint: 'claude-desktop' }),
         kind: 'interactive',
       }),
     );
@@ -829,4 +847,97 @@ test('a background PowerShell polling loop waiting for CI is waited out, then Cl
   await night.run();
   night.expectNoCountdownBefore('00:40');
   night.expectShutdownBetween('01:10', '01:12');
+});
+
+// ---- Remote Control (claude rc) ------------------------------------------------------------
+
+const startRemote = (night: Night, pid = 100, project = 'app'): void => {
+  night.openRemote(pid, project);
+  night.prompt(pid);
+};
+
+test('Remote Control: Claude watches its PR and ends its turn; CI results wake it until it is green', async () => {
+  // Claude is told to end its turn and let PR events wake it, not to poll. Before this was read,
+  // the PC shut down at 00:00, before the first CI result came in.
+  const night = new Night();
+  night
+    .at('23:00', () => startRemote(night))
+    .working(100, '23:00', '23:30')
+    .at('23:30', () => {
+      night.remoteCall(100, 'subscribe_pr_activity', { owner: 'me', repo: 'app', pullNumber: 7 }, 'Subscribed to me/app#7.');
+      night.reply(100);
+    })
+    .at('00:05', () => night.prompt(100)) // CI failed: the event starts a turn
+    .working(100, '00:05', '00:20')
+    .at('00:20', () => night.reply(100)) // a fix is pushed
+    .at('00:45', () => night.prompt(100)) // CI passed
+    .working(100, '00:45', '00:47')
+    .at('00:47', () => night.reply(100));
+  await night.run();
+  night.expectNoCountdownBefore('01:47'); // an hour after the last activity
+  night.expectShutdownBetween('02:17', '02:19');
+});
+
+test('Remote Control: a reminder sent with send_later keeps the PC on until it arrives', async () => {
+  const night = new Night();
+  night
+    .at('23:00', () => startRemote(night))
+    .working(100, '23:00', '23:30')
+    .at('23:30', () => {
+      night.remoteCall(100, 'send_later', { message: 'check the deploy', delay_minutes: 90 }, '{"trigger_id":"trig_01R"}');
+      night.reply(100);
+    })
+    .at('01:00', () => night.prompt(100)) // the reminder arrives as a new turn
+    .working(100, '01:00', '01:10')
+    .at('01:10', () => night.reply(100));
+  await night.run();
+  night.expectNoCountdownBefore('01:10');
+  night.expectShutdownBetween('01:40', '01:42');
+});
+
+test('Remote Control: an hourly scheduled task keeps the PC on until it is turned off', async () => {
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone; // whole hours wherever the test runs
+  const night = new Night();
+  night
+    .at('23:00', () => startRemote(night))
+    .working(100, '23:00', '23:20')
+    .at('23:20', () => {
+      const input = { name: 'check CI', prompt: 'check CI', initiation: 'human_request', cron_expression: `CRON_TZ=${zone} 0 * * * *` };
+      night.remoteCall(100, 'create_trigger', input, '{"trigger":{"id":"trig_01H","enabled":true}}');
+      night.reply(100);
+    })
+    .at('00:00', () => night.prompt(100))
+    .working(100, '00:00', '00:06')
+    .at('00:06', () => {
+      night.remoteCall(100, 'update_trigger', { trigger_id: 'trig_01H', enabled: false }, 'Updated.');
+      night.reply(100);
+    });
+  await night.run();
+  night.expectNoCountdownBefore('00:06');
+  night.expectShutdownBetween('00:36', '00:38');
+});
+
+test('Remote Control: a scheduled task for tomorrow morning does not keep the PC on tonight', async () => {
+  const night = new Night();
+  night
+    .at('23:00', () => startRemote(night))
+    .working(100, '23:00', '23:30')
+    .at('23:30', () => {
+      const input = { name: 'standup notes', prompt: 'write the notes', initiation: 'human_request', run_once_at: new Date(T('09:00')).toISOString() };
+      night.remoteCall(100, 'create_trigger', input, '{"trigger":{"id":"trig_01M"}}');
+      night.reply(100);
+    });
+  await night.run();
+  night.expectShutdownBetween('00:00', '00:02');
+});
+
+test('Remote Control: a permission prompt on the phone (status "waiting") counts as finished after 5 minutes', async () => {
+  const night = new Night();
+  night
+    .at('23:00', () => startRemote(night))
+    .working(100, '23:00', '00:00')
+    .at('00:00', () => night.promptWaiting(100, 'permission prompt'));
+  await night.run();
+  night.expectNoCountdownBefore('00:15');
+  night.expectShutdownBetween('00:35', '00:37');
 });

@@ -25,6 +25,10 @@ interface FakeSession {
   procStart?: string;
   cwd?: string;
   statusUpdatedAt?: number;
+  waitingFor?: string;
+  entrypoint?: string;
+  version?: string;
+  bridgeSessionId?: string;
 }
 
 const tempDir = (prefix: string): string => mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -517,4 +521,90 @@ test('a background polling loop keeps its own shell active; a later process is n
   procs = [claudeProc(11), child(31, 11, 'bash.exe', BASH_TOOL, msToFiletime(state.clock))];
   assert.equal((await pollFor(10)).sessions[0]!.verdict, 'tool');
   assert.equal((await pollFor(12)).sessions[0]!.verdict, 'stalled');
+});
+
+// ---- Remote Control (claude rc) ------------------------------------------------------------
+
+/** A session started by `claude rc` on Claude Code 2.1.337. */
+const rcSession = (pid: number, sessionId: string, bridge: string, extra: Partial<FakeSession> = {}): FakeSession => ({
+  pid,
+  sessionId,
+  status: 'idle',
+  procStart: '5000',
+  cwd: 'C:\\work\\app',
+  statusUpdatedAt: START,
+  entrypoint: 'sdk-cli',
+  version: '2.1.337',
+  bridgeSessionId: bridge,
+  ...extra,
+});
+
+function remoteTurn(tool: string, input: object, result: string, at = START): string[] {
+  const iso = new Date(at).toISOString();
+  return [
+    JSON.stringify({ type: 'user', timestamp: iso, message: { role: 'user', content: 'keep going' } }),
+    JSON.stringify({
+      type: 'assistant',
+      timestamp: iso,
+      message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: `r-${tool}`, name: `mcp__claude-code-remote__${tool}`, input }] },
+    }),
+    JSON.stringify({ type: 'user', timestamp: iso, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `r-${tool}`, content: [{ type: 'text', text: result }] }] } }),
+    JSON.stringify({ type: 'assistant', timestamp: iso, message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'I will check back.' }] } }),
+  ];
+}
+
+test('Remote Control: send_later keeps an idle session on until the message is due', async () => {
+  const lines = remoteTurn('send_later', { message: 'check the deploy', delay_minutes: 90 }, '{"trigger_id":"trig_01A"}');
+  const dir = claudeDir([rcSession(11, 'rc1', 'session_01AAA')], { rc1: lines });
+  const { state, d } = clocked(dir, () => [claudeProc(11)], [11]);
+  state.clock = START + 60 * MIN;
+  const before = await d.detect(settings);
+  assert.equal(before.sessions[0]!.verdict, 'scheduled');
+  assert.equal(before.aggregate, 'busy');
+  state.clock = START + 106 * MIN; // due at +90 min, plus 15 min of slack
+  assert.equal((await d.detect(settings)).aggregate, 'idle');
+});
+
+test('Remote Control: a task fired into another session counts only if that session runs here', async () => {
+  const at = new Date(START + HOUR).toISOString();
+  const input = { name: 'wake sibling', prompt: 'continue', initiation: 'own_followup', run_once_at: at, persistent_session_id: 'session_01BBB' };
+  const lines = remoteTurn('create_trigger', input, '{"trigger":{"id":"trig_02"}}');
+  const here = claudeDir([rcSession(11, 'rc1', 'session_01AAA'), rcSession(12, 'rc2', 'session_01BBB')], { rc1: lines, rc2: [] });
+  const { state, d } = clocked(here, () => [claudeProc(11), claudeProc(12)], [11, 12]);
+  state.clock = START + 10 * MIN;
+  assert.equal((await d.detect(settings)).aggregate, 'busy');
+
+  const elsewhere = claudeDir([rcSession(11, 'rc1', 'session_01AAA')], { rc1: lines });
+  const other = clocked(elsewhere, () => [claudeProc(11)], [11]);
+  other.state.clock = START + 10 * MIN;
+  assert.equal((await other.d.detect(settings)).aggregate, 'idle');
+});
+
+test('Remote Control: a PR watch keeps it on for an hour after the last activity; unsubscribing ends it', async () => {
+  const sub = remoteTurn('subscribe_pr_activity', { owner: 'kwang', repo: 'gsai', pullNumber: 7 }, 'Subscribed to kwang/gsai#7.');
+  const dir = claudeDir([rcSession(11, 'rc1', 'session_01AAA')], { rc1: sub });
+  const transcript = path.join(dir, 'projects', 'C--work-app', 'rc1.jsonl');
+  utimesSync(transcript, new Date(START), new Date(START));
+  const { state, d } = clocked(dir, () => [claudeProc(11)], [11]);
+  state.clock = START + 50 * MIN;
+  const watching = await d.detect(settings);
+  assert.equal(watching.sessions[0]!.verdict, 'scheduled');
+  assert.match(render('en', watching.sessions[0]!.reason), /kwang\/gsai#7/);
+  state.clock = START + 61 * MIN;
+  assert.equal((await d.detect(settings)).aggregate, 'idle');
+
+  // The PR merged: Claude stops watching, and nothing is waited for.
+  appendFileSync(transcript, `${remoteTurn('unsubscribe_pr_activity', { owner: 'kwang', repo: 'gsai', pullNumber: 7 }, 'Unsubscribed.', START + 62 * MIN).join('\n')}\n`);
+  utimesSync(transcript, new Date(START + 62 * MIN), new Date(START + 62 * MIN));
+  state.clock = START + 63 * MIN;
+  assert.equal((await d.detect(settings)).aggregate, 'idle');
+});
+
+test('Remote Control: a permission prompt sent to the phone is status "waiting", like the desktop app', async () => {
+  const dir = claudeDir([rcSession(11, 'rc1', 'session_01AAA', { status: 'waiting', waitingFor: 'permission prompt', statusUpdatedAt: START })]);
+  const { state, d } = clocked(dir, () => [claudeProc(11)], [11]);
+  state.clock = START + 2 * MIN;
+  assert.equal((await d.detect(settings)).sessions[0]!.verdict, 'waiting');
+  state.clock = START + 6 * MIN;
+  assert.equal((await d.detect(settings)).aggregate, 'idle');
 });

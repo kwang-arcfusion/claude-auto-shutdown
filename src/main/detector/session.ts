@@ -29,6 +29,11 @@ export interface SessionFile {
   kind?: string;
   /** Claude Code version that wrote the file, e.g. "2.1.325". */
   version?: string;
+  /**
+   * The cloud session ("session_01…") of a session under Remote Control: `claude rc` (entrypoint
+   * "sdk-cli") or the desktop app's Remote Control switch.
+   */
+  bridgeSessionId?: string;
 }
 
 export function parseSessionFile(text: string): SessionFile | null {
@@ -59,6 +64,7 @@ export function parseSessionFile(text: string): SessionFile | null {
     entrypoint: str(r.entrypoint),
     kind: str(r.kind),
     version: str(r.version),
+    bridgeSessionId: str(r.bridgeSessionId),
   };
 }
 
@@ -82,6 +88,11 @@ export interface SessionActivity {
   waits?: TimedWait[];
   /** The last turn ended with an API error (usage limit...): its text. */
   stoppedByError?: string | null;
+  /**
+   * Remote Control subscriptions that wake the session from outside (PR activity, a webhook):
+   * the PRs ("owner/repo#12") and when the newest subscription began.
+   */
+  watching?: { prs: string[]; since: number } | null;
 }
 
 export interface ProcessFacts {
@@ -127,6 +138,12 @@ const CHILD_TIME_SLACK_MS = 2_000;
 export const HELPER_EXTENSION_MAX_MS = 3 * 60 * MIN;
 /** Helper CPU after the turn keeps the PC on this long when toolStallMinutes is 0 (off). */
 const HELPER_AFTER_TURN_DEFAULT_MS = 20 * MIN;
+/**
+ * A session subscribed to PR activity (CI results, reviews) waits this long after its last
+ * activity for the next event, or "Max silence" if that is longer. CI runs finish well inside it;
+ * after it, nothing more is expected tonight.
+ */
+export const EVENT_WAIT_MS = 60 * MIN;
 
 /**
  * The statuses Claude Code writes (verified in the 2.1.325 binary: ["busy","shell","idle","waiting"]).
@@ -307,6 +324,17 @@ export function evaluateSession(input: EvaluateInput): Evaluation {
   }
   if (input.cronNextAt != null && input.cronUntil != null && now < input.cronUntil) {
     return result('scheduled', true, msg('reason.scheduled', { at: input.cronNextAt }));
+  }
+  // Remote Control: CI results, reviews or webhook deliveries wake the session as new turns, and
+  // Claude ends its turn to wait for them. Nothing on this PC shows them coming, so wait a while.
+  if (input.watching) {
+    const until = Math.max(input.watching.since, latest ?? input.watching.since) + Math.max(EVENT_WAIT_MS, stalledMs);
+    if (now < until) {
+      const { prs } = input.watching;
+      return prs.length > 0
+        ? result('scheduled', true, msg('reason.watchingPr', { pr: prs.join(', '), at: until }))
+        : result('scheduled', true, msg('reason.watchingUrl', { at: until }));
+    }
   }
   // The turn ended with an API error (usage limit, overload...): Claude stops there until someone
   // acts, so guesses about background work (subagent leftovers, helper CPU) no longer matter.
