@@ -148,6 +148,14 @@ test('an idle session with a background tool shell keeps the machine on', async 
   assert.deepEqual(r.sessions[0]!.toolProcesses, ['bash.exe', 'node.exe']);
 });
 
+test('processes that do not count as work are still reported, so the log can show them', async () => {
+  const dir = claudeDir([{ pid: 11, sessionId: 'a', status: 'idle', procStart: '5000', statusUpdatedAt: Date.now() }]);
+  const snap = new FakeSnapshotter(() => [claudeProc(11), child(21, 11, 'mcp-server.exe', MCP_SERVER)]);
+  const r = await detector(dir, snap, [11]).detect(settings);
+  assert.equal(r.aggregate, 'idle');
+  assert.deepEqual(r.sessions[0]!.otherProcesses, ['mcp-server.exe']);
+});
+
 test('session files left by exited or replaced processes are ignored', async () => {
   const dir = claudeDir([
     { pid: 11, sessionId: 'dead', status: 'busy', procStart: '5000', statusUpdatedAt: Date.now() },
@@ -290,7 +298,7 @@ test('hundreds of finished subagents and fresh tool-results do not count; one ru
 
 // ---- hung, quiet and sleeping background commands -----------------------------------------
 
-test('a background command with no activity for 20 minutes counts as hung; CPU use wakes it up', async () => {
+test('a shell with nothing under it counts as hung after 20 quiet minutes; CPU use wakes it up', async () => {
   const dir = claudeDir([{ pid: 11, sessionId: 'a', status: 'idle', procStart: '5000', statusUpdatedAt: START }]);
   let cpu = 0;
   const { state, d, pollFor } = clocked(dir, () => [claudeProc(11), { ...child(21, 11, 'bash.exe', BASH_TOOL), cpuTicks: cpu }], [11]);
@@ -321,7 +329,7 @@ test('output written by a background task counts as activity', async () => {
   assert.equal((await d.detect(settings)).sessions[0]!.verdict, 'tool');
 });
 
-test('a timed sleep keeps waiting until it should end, then counts as hung after 20 quiet minutes', async () => {
+test('a timed sleep keeps waiting until it should end, then counts as hung after 3 quiet hours', async () => {
   const dir = claudeDir([{ pid: 11, sessionId: 'a', status: 'idle', procStart: '5000', statusUpdatedAt: START }]);
   const procs = (): ProcInfo[] => [
     claudeProc(11),
@@ -330,8 +338,8 @@ test('a timed sleep keeps waiting until it should end, then counts as hung after
   ];
   const { pollFor } = clocked(dir, procs, [11]);
   assert.equal((await pollFor(59)).sessions[0]!.verdict, 'tool');
-  assert.equal((await pollFor(21)).sessions[0]!.verdict, 'tool'); // sleep ended ~61 min, quiet < 20 min
-  assert.equal((await pollFor(3)).sessions[0]!.verdict, 'stalled');
+  assert.equal((await pollFor(170)).sessions[0]!.verdict, 'tool'); // sleep ended ~61 min, quiet < 3 h
+  assert.equal((await pollFor(15)).sessions[0]!.verdict, 'stalled');
 });
 
 // ---- waiting for the user, subagents, scheduled wake-ups ----------------------------------

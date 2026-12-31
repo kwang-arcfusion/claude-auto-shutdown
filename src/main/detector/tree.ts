@@ -2,12 +2,15 @@ import type { ProcInfo } from './processes';
 
 /**
  * Command-line markers of shells that Claude Code starts for its tools, including
- * background tasks. Verified on Claude Code 2.1.325 for Windows:
+ * background tasks. Verified on Claude Code 2.1.325 and 2.1.358 for Windows:
  *   Bash tool:       bash.exe -c "source ~/.claude/shell-snapshots/snapshot-bash-....sh ..."
+ *   Bash tool, from 2.1.358 for most commands: a shell that reads its command from a pipe, so
+ *                    the command line shows neither the snapshot file nor the command:
+ *                    bash.exe -c "(( BASH_VERSINFO... )) && ... \"$__CLAUDE_MARK_PATH\" ... eval ..."
  *   PowerShell tool: cmd.exe /d /s /c "... powershell.exe ... $env:CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT ..."
  * MCP servers are also children of the session process but carry neither marker.
  */
-export const TOOL_SIGNATURES: readonly RegExp[] = [/shell-snapshots[\\/]/i, /CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT/i];
+export const TOOL_SIGNATURES: readonly RegExp[] = [/shell-snapshots[\\/]/i, /__CLAUDE_MARK_PATH/, /CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT/i];
 
 /** Console hosts attached to console programs; never real work. */
 const IGNORED_NAMES = new Set(['conhost.exe']);
@@ -32,7 +35,15 @@ export function indexProcesses(procs: readonly ProcInfo[]): ProcessIndex {
   return { byPid, children };
 }
 
+/** One command Claude started: its shell (or a detached program) and everything under it. */
+export interface Command {
+  root: ProcInfo;
+  procs: ProcInfo[];
+}
+
 export interface Descendants {
+  /** `tools`, one entry per command. */
+  commands: Command[];
   /** Tool shells and everything running under them. */
   tools: ProcInfo[];
   /** Everything else under the session, e.g. MCP servers (or a shell without a known marker). */
@@ -42,29 +53,58 @@ export interface Descendants {
 }
 
 export function classifyDescendants(index: ProcessIndex, root: ProcInfo): Descendants {
-  const tools: ProcInfo[] = [];
+  const commands: Command[] = [];
   const helpers: ProcInfo[] = [];
   let newestCreatedAt: number | null = null;
   const seen = new Set<number>([root.pid]);
-  const stack: Array<{ proc: ProcInfo; inTool: boolean }> = [{ proc: root, inTool: false }];
+  const stack: Array<{ proc: ProcInfo; command: Command | null }> = [{ proc: root, command: null }];
   while (stack.length > 0) {
-    const { proc: parent, inTool } = stack.pop()!;
+    const { proc: parent, command: parentCommand } = stack.pop()!;
     for (const child of index.children.get(parent.pid) ?? []) {
       if (seen.has(child.pid)) continue;
       // Windows reuses PIDs: a "child" created before its parent belongs to an older process.
-      if (parent.created && child.created && child.created < parent.created) continue;
+      // (A link from Git Bash's own table is no guess, and there a parent can be the newer one.)
+      if (!child.linked && parent.created && child.created && child.created < parent.created) continue;
       seen.add(child.pid);
       if (child.created) {
         const createdMs = filetimeToMs(child.created);
         if (newestCreatedAt === null || createdMs > newestCreatedAt) newestCreatedAt = createdMs;
       }
       if (IGNORED_NAMES.has(child.name.toLowerCase())) continue;
-      const tool = inTool || isToolProcess(child);
-      (tool ? tools : helpers).push(child);
-      stack.push({ proc: child, inTool: tool });
+      let command = parentCommand;
+      if (!command && (isToolProcess(child) || child.detached)) {
+        command = { root: child, procs: [] };
+        commands.push(command);
+      }
+      (command ? command.procs : helpers).push(child);
+      stack.push({ proc: child, command });
     }
   }
-  return { tools, helpers, newestCreatedAt };
+  return { commands, tools: commands.flatMap((c) => c.procs), helpers, newestCreatedAt };
+}
+
+/** A test, build check or the like by name: `--test`, `test:e2e`, `smoke-teach.cjs`, `app.spec.ts`, `pytest`. */
+const TEST_NAME = /^(?:--)?(?:tests?|specs?|e2e|smoke|bench|benchmark|jest|vitest|mocha|pytest|playwright|cypress)(?:[.:_-]|$)|[._-](?:tests?|specs?|e2e|smoke)(?:[.:_-]|$)/i;
+
+function looksLikeTest(p: ProcInfo): boolean {
+  if (isToolProcess(p)) return false; // the shell's own line holds Claude Code's wrapper
+  return (p.cmd.match(/"[^"]*"|\S+/g) ?? []).some((token) => TEST_NAME.test(token.replace(/"/g, '').split(/[\\/]/).pop()!));
+}
+
+/** Coreutils `timeout 900 cmd` (Git Bash), not cmd's `timeout /t 60`. */
+const isTimeLimit = (p: ProcInfo): boolean => p.name.toLowerCase() === 'timeout.exe' && !/\s\/t\b/i.test(p.cmd);
+
+/**
+ * Whether a command finishes by itself, so that it is worth waiting for while it is quiet. A server
+ * (`npm run dev`) never does, and neither do the daemons that tools detach (build servers and such).
+ * Tests often open ports of their own: a time limit or a test's name says they do end.
+ */
+export function endsByItself(command: Command): boolean {
+  const { root, procs } = command;
+  if (procs.some((p) => isTimeLimit(p) || looksLikeTest(p))) return true;
+  if (root.detached || procs.some((p) => p.listening)) return false;
+  // Bash with no program under it has nothing to wait for (it may be a shell kept ready).
+  return procs.some((p) => p.name.toLowerCase() !== 'bash.exe');
 }
 
 const FILETIME_UNIX_EPOCH_MS = 11_644_473_600_000;

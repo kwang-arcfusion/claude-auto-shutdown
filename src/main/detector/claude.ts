@@ -9,6 +9,7 @@ import {
   KNOWN_STATUSES,
   maxOf,
   parseSessionFile,
+  type CommandFacts,
   type Evaluation,
   type ProcessFacts,
   type SessionActivity,
@@ -17,7 +18,7 @@ import {
 import { nextCronTime } from './cron';
 import { applyRemoteOp, normalizeSessionId, remoteSchedule, remoteWatching, type RemoteWake } from './remote';
 import { emptyTranscriptInfo, latestMtimeUnder, TranscriptInfoCache, TranscriptLocator, type CronJob, type TimedWait, type TranscriptInfo } from './transcript';
-import { classifyDescendants, filetimeToMs, indexProcesses, sessionIdentity, sleepEndsAt } from './tree';
+import { classifyDescendants, endsByItself, filetimeToMs, indexProcesses, sessionIdentity, sleepEndsAt } from './tree';
 
 /** Tool processes count as active at or above this CPU use (% of one core)... */
 const TOOL_ACTIVE_CPU_PERCENT = 2;
@@ -89,6 +90,15 @@ export interface ClaudeDetectorOptions {
   sleep?: (ms: number) => Promise<void>;
 }
 
+/** What a session's side folder (subagents, workflows) shows. */
+interface SideFolder {
+  latest: number | null;
+  /** Latest write of a subagent transcript that is still mid-turn. */
+  runningSubagentAt: number | null;
+  /** One of those is waiting for a tool's result. */
+  toolPending: boolean;
+}
+
 interface ToolWatch {
   signature: string;
   activeAt: number;
@@ -110,6 +120,7 @@ function toInfo(file: SessionFile, activity: SessionActivity, evaluation: Evalua
     lastActivityAt: maxOf(activity.lastActivityAt, activity.sideActivityAt),
     transcriptState: activity.transcriptState,
     toolProcesses: processes ? [...new Set(processes.tools.map((p) => p.name))] : [],
+    otherProcesses: [...new Set((processes?.helpers ?? []).map((p) => p.name))],
     helperCpuPercent: processes?.helperCpuPercent ?? null,
     processesChecked: processes !== null,
   };
@@ -282,17 +293,21 @@ export class ClaudeDetector implements Detector {
         ? helpers.some((p) => (rate(p)?.cpuPercent ?? 0) >= TOOL_ACTIVE_CPU_PERCENT || (rate(p)?.ioBytesPerSec ?? 0) >= TOOL_ACTIVE_IO_BYTES_PER_SEC)
         : true;
       const key = `${file.pid}:${file.procStart ?? ''}`;
-      let toolsActiveAt: number | null = null;
-      let shellActiveAt: number | null = null;
-      if (tools.length > 0) {
-        watched.add(key);
-        toolsActiveAt = await this.toolsActiveAt(key, file.sessionId, tools, usage, checkedAt, maxAgeMs, activity[i]!.waits ?? []);
-      } else if (file.status === 'shell' && helpers.length > 0) {
-        // Claude says a shell is running but none has a known marker: watch everything under it.
-        watched.add(`${key}:shell`);
-        shellActiveAt = await this.toolsActiveAt(`${key}:shell`, file.sessionId, helpers, usage, checkedAt, maxAgeMs, activity[i]!.waits ?? []);
+      const activeAt = (watchKey: string, procs: readonly ProcInfo[]): Promise<number> => {
+        watched.add(watchKey);
+        return this.toolsActiveAt(watchKey, file.sessionId, procs, usage, checkedAt, maxAgeMs, activity[i]!.waits ?? []);
+      };
+      const commands: CommandFacts[] = [];
+      for (const command of tree.commands) {
+        commands.push({ procs: command.procs, activeAt: await activeAt(`${key}:${procKey(command.root)}`, command.procs), ends: endsByItself(command) });
       }
-      const processes: ProcessFacts = { tools, helperCpuPercent, toolsActiveAt, newestChildAt: newestCreatedAt, helpersActiveNow, shellActiveAt };
+      if (late.length > 0) commands.push({ procs: late, activeAt: await activeAt(`${key}:late`, late), ends: false });
+      let shellActiveAt: number | null = null;
+      if (tools.length === 0 && file.status === 'shell' && helpers.length > 0) {
+        // Claude says a shell is running but none has a known marker: watch everything under it.
+        shellActiveAt = await activeAt(`${key}:shell`, helpers);
+      }
+      const processes: ProcessFacts = { tools, commands, helpers, helperCpuPercent, newestChildAt: newestCreatedAt, helpersActiveNow, shellActiveAt };
       const evaluation = evaluateSession({ file, ...activity[i]!, processes, now: checkedAt, settings });
       sessions.push(toInfo(file, activity[i]!, evaluation, processes));
     }
@@ -354,12 +369,13 @@ export class ClaudeDetector implements Detector {
     const quietMs = lastActivityAt === null ? Number.POSITIVE_INFINITY : now - lastActivityAt;
     const needFolder = file.status !== 'busy' || file.waitingFor !== undefined || (stalledMs > 0 && quietMs >= stalledMs);
     // Side folders (subagents, workflows) can sit next to any copy.
-    const folder: { latest: number | null; runningSubagentAt: number | null } = { latest: null, runningSubagentAt: null };
+    const folder: SideFolder = { latest: null, runningSubagentAt: null, toolPending: false };
     if (needFolder) {
       for (const copy of copies) {
-        const found = await this.scanSessionFolder(path.join(path.dirname(copy.file), file.sessionId), now, stalledMs);
+        const found = await this.scanSessionFolder(path.join(path.dirname(copy.file), file.sessionId), now, stalledMs, settings.quietCommandMinutes * 60_000);
         folder.latest = maxOf(folder.latest, found.latest);
         folder.runningSubagentAt = maxOf(folder.runningSubagentAt, found.runningSubagentAt);
+        folder.toolPending ||= found.toolPending;
       }
       // A busy session gone quiet: its work may be written elsewhere in the project folder.
       if (file.status === 'busy' && stalledMs > 0 && quietMs >= stalledMs && (folder.latest === null || now - folder.latest >= stalledMs)) {
@@ -373,6 +389,7 @@ export class ClaudeDetector implements Detector {
       lastActivityAt,
       sideActivityAt: folder.latest,
       runningSubagentAt: folder.runningSubagentAt,
+      subagentToolPending: folder.toolPending,
       cronNextAt: schedule?.nextAt ?? null,
       cronUntil: schedule?.until ?? null,
       waits: [...memory.waits.values()],
@@ -461,7 +478,7 @@ export class ClaudeDetector implements Detector {
    * workflows/<run>.json appears only when it ends. tool-results/ is skipped (written during
    * tool calls, when the session is busy anyway). Only subagents recent enough to matter are read.
    */
-  private async scanSessionFolder(dir: string, now: number, stalledMs: number): Promise<{ latest: number | null; runningSubagentAt: number | null }> {
+  private async scanSessionFolder(dir: string, now: number, stalledMs: number, quietCommandMs: number): Promise<SideFolder> {
     let latest: number | null = null;
     const subagents: Array<{ file: string; mtimeMs: number; size: number }> = [];
     const walk = async (folder: string, depth: number, inSubagents: boolean): Promise<void> => {
@@ -489,13 +506,18 @@ export class ClaudeDetector implements Detector {
     // Deep enough for workflow agents: <session>/subagents/workflows/<run>/agent-*.jsonl.
     await walk(dir, SIDE_FOLDER_DEPTH, false);
 
-    const window = stalledMs > 0 ? Math.min(stalledMs, SUBAGENT_LOOKBACK_MS) : SUBAGENT_LOOKBACK_MS;
-    const recent = subagents.filter((s) => now - s.mtimeMs < window).sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const within = (ms: number): number => (ms > 0 ? Math.min(ms, SUBAGENT_LOOKBACK_MS) : SUBAGENT_LOOKBACK_MS);
+    const window = within(stalledMs);
+    const pendingWindow = within(quietCommandMs); // one waiting for a tool's result can be quiet for longer
+    const recent = subagents.filter((s) => now - s.mtimeMs < Math.max(window, pendingWindow)).sort((a, b) => b.mtimeMs - a.mtimeMs);
+    let runningSubagentAt: number | null = null;
     for (const s of recent) {
       const info = await this.transcripts.get(s.file, s.mtimeMs, s.size);
-      if (info.state === 'running') return { latest, runningSubagentAt: s.mtimeMs };
+      if (info.state !== 'running') continue;
+      if (now - s.mtimeMs < window) runningSubagentAt = maxOf(runningSubagentAt, s.mtimeMs);
+      if (info.pendingTools.length > 0 && now - s.mtimeMs < pendingWindow) return { latest, runningSubagentAt, toolPending: true };
     }
-    return { latest, runningSubagentAt: null };
+    return { latest, runningSubagentAt, toolPending: false };
   }
 
   /**

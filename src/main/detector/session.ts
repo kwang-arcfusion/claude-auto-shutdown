@@ -93,14 +93,26 @@ export interface SessionActivity {
    * the PRs ("owner/repo#12") and when the newest subscription began.
    */
   watching?: { prs: string[]; since: number } | null;
+  /** A subagent is waiting for the result of a tool call. */
+  subagentToolPending?: boolean;
+}
+
+export interface CommandFacts {
+  procs: ProcInfo[];
+  /** When it last showed any activity (CPU, I/O, output, process changes, timed sleep). */
+  activeAt: number;
+  /** It finishes by itself (a test, a build), unlike a server or a daemon left running. */
+  ends: boolean;
 }
 
 export interface ProcessFacts {
   tools: ProcInfo[];
+  /** Everything else under the session. */
+  helpers?: ProcInfo[];
   /** Total CPU % of helper processes; null when it could not be measured. */
   helperCpuPercent: number | null;
-  /** When the tool processes last showed any activity (CPU, I/O, output, process changes, timed sleep). */
-  toolsActiveAt: number | null;
+  /** The same tool processes, one entry per command Claude started. */
+  commands: CommandFacts[];
   /** Newest creation time (ms) among all of the session's descendants. */
   newestChildAt?: number | null;
   /** Helper processes used CPU or I/O since the previous check (true when unknown). */
@@ -136,6 +148,8 @@ export const WAKE_GRACE_MS = 5 * MIN;
 const CHILD_TIME_SLACK_MS = 2_000;
 /** Helper CPU can stretch the silence rule of a busy turn, but only this far. */
 export const HELPER_EXTENSION_MAX_MS = 3 * 60 * MIN;
+/** From this long without activity, a command's reason says how long it has been quiet. */
+const QUIET_NOTE_MS = 5 * MIN;
 /** Helper CPU after the turn keeps the PC on this long when toolStallMinutes is 0 (off). */
 const HELPER_AFTER_TURN_DEFAULT_MS = 20 * MIN;
 /**
@@ -187,6 +201,8 @@ export function compareVersions(a: string | undefined, b: string): number | null
   return 0;
 }
 
+const reportsOwnState = (file: SessionFile): boolean => (compareVersions(file.version, REPORTS_OWN_STATE_FROM) ?? -1) >= 0;
+
 export function maxOf(...values: Array<number | null | undefined>): number | null {
   let max: number | null = null;
   for (const v of values) {
@@ -226,7 +242,7 @@ function detectWaiting(input: EvaluateInput, busy: boolean, latest: number | nul
   if (!busy) return null;
   // A version that reports prompts itself is not waiting while it says "busy": a slow tool is
   // just slow. Older versions only show a prompt as a tool call that does not start.
-  if ((compareVersions(file.version, REPORTS_OWN_STATE_FROM) ?? -1) >= 0) return null;
+  if (reportsOwnState(file)) return null;
   let needsCheck = false;
   for (const tool of input.pendingTools) {
     const at = tool.at ?? latest ?? now;
@@ -255,6 +271,7 @@ export function evaluateSession(input: EvaluateInput): Evaluation {
   const busy = file.status !== undefined ? file.status === 'busy' : input.transcriptState !== 'ended';
 
   const toolStallMs = settings.toolStallMinutes * MIN;
+  const quietCommandMs = settings.quietCommandMinutes * MIN;
   const stalledMs = settings.stalledMinutes * MIN;
 
   // 0. A status this app does not know (Claude Code updated?) never counts as finished. After a
@@ -264,13 +281,19 @@ export function evaluateSession(input: EvaluateInput): Evaluation {
     return result('working', true, msg('reason.unknownStatus', { status: file.status }), needsCheck);
   }
 
-  // 1. Commands Claude started, including background tasks: wait while they show any activity.
-  let hung: ProcInfo[] = [];
-  if (processes && processes.tools.length > 0) {
-    const idleMs = now - (processes.toolsActiveAt ?? now);
-    if (toolStallMs <= 0 || idleMs < toolStallMs) return result('tool', true, msg('reason.tool', { names: toolNames(processes.tools) }));
-    hung = processes.tools; // no CPU, I/O, output or process changes for too long
+  // 1. Commands Claude started, including background tasks. Each is judged by itself: one that is
+  // going to finish is waited for even while it is quiet, a server only while it shows activity.
+  const commands = processes?.commands ?? [];
+  const waitedFor = commands.filter((c) => {
+    const limit = c.ends ? quietCommandMs : toolStallMs;
+    return limit <= 0 || now - c.activeAt < limit;
+  });
+  if (waitedFor.length > 0) {
+    const names = toolNames(waitedFor.flatMap((c) => c.procs));
+    const quiet = now - Math.max(...waitedFor.map((c) => c.activeAt));
+    return result('tool', true, quiet >= QUIET_NOTE_MS ? msg('reason.toolQuiet', { names, ms: quiet }) : msg('reason.tool', { names }));
   }
+  const hung = commands; // no CPU, I/O, output or process changes for too long
 
   // 1b. Claude Code itself says a shell is still running ("shell"), but none carries a known
   // marker (another shell, unreadable command lines...): judge by the activity of everything
@@ -310,6 +333,12 @@ export function evaluateSession(input: EvaluateInput): Evaluation {
       if (processes === null) {
         return result(waiting ? 'waiting' : 'working', true, msg('reason.quietChecking', { ms: quietMs }), true);
       }
+      // Still waiting for a tool's result (a long MCP call writes nothing until it is done). Only
+      // versions that report prompts: on older ones this may be a prompt nobody answers.
+      const pendingTool = input.pendingTools.at(-1)?.name ?? (input.subagentToolPending ? 'Agent' : null);
+      if (pendingTool !== null && reportsOwnState(file) && (quietCommandMs <= 0 || quietMs < quietCommandMs)) {
+        return result('working', true, msg('reason.toolPending', { tool: pendingTool, ms: quietMs }));
+      }
       if (!helperBusy || quietMs >= HELPER_EXTENSION_MAX_MS) {
         return result('stalled', false, msg('reason.quietFinished', { ms: quietMs }));
       }
@@ -339,8 +368,7 @@ export function evaluateSession(input: EvaluateInput): Evaluation {
   // The turn ended with an API error (usage limit, overload...): Claude stops there until someone
   // acts, so guesses about background work (subagent leftovers, helper CPU) no longer matter.
   if (input.stoppedByError) return result('stopped', false, msg('reason.stoppedByError', { detail: input.stoppedByError }));
-  const reportsOwnState = (compareVersions(file.version, REPORTS_OWN_STATE_FROM) ?? -1) >= 0;
-  if (!reportsOwnState && input.runningSubagentAt !== null && (stalledMs <= 0 || now - input.runningSubagentAt < stalledMs)) {
+  if (!reportsOwnState(file) && input.runningSubagentAt !== null && (stalledMs <= 0 || now - input.runningSubagentAt < stalledMs)) {
     return result('background', true, msg('reason.subagent'));
   }
   if (input.sideActivityAt !== null && now - input.sideActivityAt < SIDE_ACTIVITY_WINDOW_MS) {
@@ -352,8 +380,8 @@ export function evaluateSession(input: EvaluateInput): Evaluation {
     return result('background', true, msg('reason.helperCpu', { cpu: processes!.helperCpuPercent!.toFixed(1) }));
   }
   if (hung.length > 0) {
-    const idleMs = now - (processes!.toolsActiveAt ?? now);
-    return result('stalled', false, msg('reason.toolHung', { ms: idleMs, names: toolNames(hung) }));
+    const params = { ms: now - Math.max(...hung.map((c) => c.activeAt)), names: toolNames(hung.flatMap((c) => c.procs)) };
+    return result('stalled', false, msg(hung.some((c) => c.ends) ? 'reason.toolHung' : 'reason.leftRunning', params));
   }
   if (shellHungMs !== null) return result('stalled', false, msg('reason.shellHung', { ms: shellHungMs }));
   return result('idle', false, msg(processes ? 'reason.idle' : 'reason.idleUnchecked'));

@@ -23,19 +23,20 @@ With the setting off, closing the window quits the app, unless it is watching. W
 
 - Each session writes `%USERPROFILE%\.claude\sessions\<pid>.json` with the status `busy`, `idle`, `waiting` or `shell`. The app also checks that the session's process is really still running.
 - **Waiting for an answer** (a permission prompt, a question, a plan or an MCP input request; status `waiting`): counts as finished after 5 minutes.
-- **Background commands**: the app waits as long as they show activity (CPU, disk or network I/O, output, new processes). A command that has been quiet for more than 20 minutes counts as stuck. A timed wait (`sleep N`, `Start-Sleep N`, `timeout /t N`) is waited out.
+- **Background commands**: the app waits as long as they show activity (CPU, disk or network I/O, output, new processes). A command that ends by itself, such as a test or a build, is waited for until it is done, even while it is quiet; only after 3 hours with no activity at all does it count as stuck. A server left running (it listens on a port) stops counting after 20 quiet minutes. Each command is judged by itself.
+- **Detached work** (`nohup ... &`, `Start-Process`) is traced back to the session that started it and waited for while it is active, up to 20 quiet minutes. Programs with a window, such as a browser Claude opened, do not count.
 - **Subagents and workflows** that are still working keep the app waiting. So does a `/loop`, whether it uses ScheduleWakeup or CronCreate, until its next run.
 - **Remote Control** (`claude rc`, or a session driven from the Claude mobile app or claude.ai) runs on this PC and is detected like any other session. On top of that:
   - a reminder or scheduled task Claude sets for itself (`send_later`, `create_trigger`) keeps the app waiting until it runs;
   - a PR it watches for CI results and reviews (`subscribe_pr_activity`) keeps it waiting for an hour after the last activity.
-- A session that says `busy` but has been silent for more than 45 minutes, and fits none of the cases above, counts as finished.
+- A session that says `busy` but has been silent for more than 45 minutes, and fits none of the cases above, counts as finished. While a tool call (a long MCP call, say) still has no result, that is 3 hours.
 - If the status cannot be read, the PC is never shut down.
 
 Every case, the test that covers it, and the known limits are listed in [docs/detection-cases.md](docs/detection-cases.md).
 
 ## Limitations
 
-- Work detached from Claude (`nohup ... &`, `Start-Process`, `docker run -d`) runs outside the session's process tree, so the app cannot see it.
+- Work that does not run as a Windows process Claude started (`docker run -d`, jobs left in WSL, remote machines) cannot be seen. Neither can detached work whose session has closed.
 - If Claude runs as administrator but this app does not, command lines may be unreadable. The app then relies on the `shell` status and process creation times.
 - Claude in WSL, or with another `CLAUDE_CONFIG_DIR`, is not seen. You can point "Claude folder" in Settings at one folder at a time.
 - The app reads Claude Code's internal file formats, which can change in an update. It watches for that by itself: a session status it does not know, or a transcript still mid-turn with no status file, keeps the PC on and shows a warning in the window and the log. `npm run detect -- --full` shows everything the detector sees.

@@ -26,7 +26,7 @@ const limitError = line({
 const prompt = line({ type: 'user', message: { role: 'user', content: 'continue' } });
 const reply = line({ type: 'assistant', message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } });
 
-const facts = (overrides: Partial<ProcessFacts> = {}): ProcessFacts => ({ tools: [], helperCpuPercent: 0, toolsActiveAt: null, ...overrides });
+const facts = (overrides: Partial<ProcessFacts> = {}): ProcessFacts => ({ tools: [], commands: [], helperCpuPercent: 0, ...overrides });
 function input(file: Partial<SessionFile>, overrides: Partial<EvaluateInput> = {}): EvaluateInput {
   return {
     file: { pid: 1, sessionId: 's', status: 'idle', statusUpdatedAt: NOW - MIN, ...file },
@@ -61,7 +61,8 @@ test('stopped by an API error: finished at once, whatever helpers or subagent le
   assert.equal(render('th', stopped.reason), "หยุดเพราะเกิดข้อผิดพลาด: You've hit your 5-hour limit");
 
   // A command still running keeps the PC on, and a /loop wake-up still counts.
-  const running = facts({ tools: [{ pid: 9, ppid: 1, name: 'bash.exe', created: 1, cpuTicks: 0, ioBytes: 0, cmd: '' } as ProcInfo], toolsActiveAt: NOW });
+  const tools: ProcInfo[] = [{ pid: 9, ppid: 1, name: 'bash.exe', created: 1, cpuTicks: 0, ioBytes: 0, cmd: '' }];
+  const running = facts({ tools, commands: [{ procs: tools, activeAt: NOW, ends: true }] });
   assert.equal(evaluateSession(input({}, { stoppedByError: 'limit', processes: running })).verdict, 'tool');
   assert.equal(evaluateSession(input({}, { stoppedByError: 'limit', scheduledWakeAt: NOW + 10 * MIN })).verdict, 'scheduled');
 });

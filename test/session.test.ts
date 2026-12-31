@@ -11,7 +11,12 @@ const text = (message: Message): string => render('en', message);
 const NOW = 1_800_000_000_000;
 const MIN = 60_000;
 const proc = (name: string): ProcInfo => ({ pid: 10, ppid: 1, name, created: 1, cpuTicks: 0, ioBytes: 0, cmd: '' });
-const facts = (overrides: Partial<ProcessFacts> = {}): ProcessFacts => ({ tools: [], helperCpuPercent: 0, toolsActiveAt: null, ...overrides });
+const facts = (overrides: Partial<ProcessFacts> = {}): ProcessFacts => ({ tools: [], commands: [], helperCpuPercent: 0, ...overrides });
+/** One command last active `agoMs` ago; ends: false = a server or a detached daemon. */
+const command = (name: string, agoMs: number, ends = true): ProcessFacts => {
+  const procs = [proc(name)];
+  return facts({ tools: procs, commands: [{ procs, activeAt: NOW - agoMs, ends }] });
+};
 const pending = (name: string, agoMs: number): PendingTool => ({ id: `toolu_${name}`, name, at: NOW - agoMs });
 
 function input(file: Partial<SessionFile>, overrides: Partial<EvaluateInput> = {}): EvaluateInput {
@@ -83,7 +88,7 @@ test('without a status field the transcript decides, and unknown counts as busy'
 
 test('an active tool shell blocks, also when the turn is over (background task, status "shell")', () => {
   for (const status of ['idle', 'shell', 'busy']) {
-    const r = evaluateSession(input({ status }, { processes: facts({ tools: [proc('bash.exe')], toolsActiveAt: NOW - MIN }) }));
+    const r = evaluateSession(input({ status }, { processes: command('bash.exe', MIN) }));
     assert.equal(r.verdict, 'tool', status);
     assert.equal(r.blocksShutdown, true, status);
     assert.match(text(r.reason), /bash\.exe/);
@@ -92,13 +97,49 @@ test('an active tool shell blocks, also when the turn is over (background task, 
 
 test('an active long-running tool is never treated as stalled', () => {
   const r = evaluateSession(
-    input({ status: 'busy' }, { lastActivityAt: NOW - 120 * MIN, processes: facts({ tools: [proc('node.exe')], toolsActiveAt: NOW - 2 * MIN }) }),
+    input({ status: 'busy' }, { lastActivityAt: NOW - 120 * MIN, processes: command('node.exe', 2 * MIN) }),
   );
   assert.equal(r.verdict, 'tool');
 });
 
-test('a background command with no activity for toolStallMinutes counts as hung', () => {
-  const hung = facts({ tools: [proc('node.exe')], toolsActiveAt: NOW - 21 * MIN });
+test('a quiet command that ends by itself is waited for until quietCommandMinutes', () => {
+  const at = (minutes: number, settings = DEFAULT_SETTINGS) => evaluateSession(input({ status: 'idle' }, { processes: command('node.exe', minutes * MIN), settings }));
+  assert.equal(text(at(2).reason), 'Running a command (node.exe)');
+  assert.equal(at(179).blocksShutdown, true);
+  assert.equal(text(at(179).reason), 'Waiting for a command to finish (node.exe); quiet for 2 h 59 min');
+  assert.equal(at(181).verdict, 'stalled');
+  assert.equal(at(181).reason.code, 'reason.toolHung');
+  assert.equal(at(600, { ...DEFAULT_SETTINGS, quietCommandMinutes: 0 }).blocksShutdown, true);
+});
+
+test('an idle server does not hide a quiet test next to it, and does not outlast it', () => {
+  const server = { procs: [proc('vite.exe')], activeAt: NOW - 90 * MIN, ends: false };
+  const quietTest = { procs: [proc('node.exe')], activeAt: NOW - 60 * MIN, ends: true };
+  const both = evaluateSession(input({ status: 'idle' }, { processes: facts({ tools: [], commands: [server, quietTest] }) }));
+  assert.equal(both.blocksShutdown, true);
+  assert.equal(text(both.reason), 'Waiting for a command to finish (node.exe); quiet for 1 h 0 min');
+  const alone = evaluateSession(input({ status: 'idle' }, { processes: facts({ tools: [], commands: [server] }) }));
+  assert.equal(alone.blocksShutdown, false);
+  assert.equal(alone.reason.code, 'reason.leftRunning');
+});
+
+test('a silent busy turn waiting for a tool result is not stuck after 45 minutes; one waiting for nothing is', () => {
+  const quiet = (minutes: number, overrides: Partial<EvaluateInput>, version = '2.1.358') =>
+    evaluateSession(input({ status: 'busy', version }, { lastActivityAt: NOW - minutes * MIN, ...overrides }));
+  const mcp = [pending('mcp__db__query', 60 * MIN)];
+  assert.equal(quiet(60, { pendingTools: mcp }).blocksShutdown, true);
+  assert.equal(text(quiet(60, { pendingTools: mcp }).reason), 'Waiting for the result of mcp__db__query; quiet for 1 h 0 min');
+  assert.equal(quiet(60, { subagentToolPending: true }).blocksShutdown, true);
+  assert.equal(quiet(181, { pendingTools: mcp }).blocksShutdown, false);
+  assert.equal(quiet(60, {}).verdict, 'stalled');
+  // Before Claude Code reported prompts, this could be a prompt nobody answers.
+  assert.equal(quiet(60, { pendingTools: mcp }, '2.1.300').verdict, 'stalled');
+  // Processes are still checked once: a file left by a process that exited must not count.
+  assert.equal(quiet(60, { pendingTools: mcp, processes: null }).needsProcessCheck, true);
+});
+
+test('a server or detached program with no activity for toolStallMinutes no longer counts', () => {
+  const hung = command('node.exe', 21 * MIN, false);
   const idle = evaluateSession(input({ status: 'idle' }, { processes: hung }));
   assert.equal(idle.verdict, 'stalled');
   assert.equal(idle.blocksShutdown, false);
@@ -138,7 +179,7 @@ test('a Bash call with no shell after the grace period is a permission prompt', 
   assert.match(render('th', prompt.reason), /อนุญาตให้ใช้ Bash/);
 
   // The shell is running: the command was allowed and is doing its job.
-  const running = evaluateSession(input({ status: 'busy' }, { pendingTools: bash, processes: facts({ tools: [proc('bash.exe')], toolsActiveAt: NOW }) }));
+  const running = evaluateSession(input({ status: 'busy' }, { pendingTools: bash, processes: command('bash.exe', 0) }));
   assert.equal(running.verdict, 'tool');
 
   // Within the grace period the shell may simply not have started yet.

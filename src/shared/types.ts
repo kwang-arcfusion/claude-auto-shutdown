@@ -11,7 +11,12 @@ export interface Settings {
   countdownMinutes: number;
   /** Waiting this long for the user's answer (permission prompt, question) counts as finished. 0 turns this off. */
   waitingMinutes: number;
-  /** A command Claude started (e.g. a background task) showing no activity this long counts as hung. 0 turns this off. */
+  /**
+   * A command that finishes by itself (a test, a build) is waited for until it ends. Only one with no
+   * activity at all for this long counts as hung. 0 turns this off.
+   */
+  quietCommandMinutes: number;
+  /** A server or detached program Claude left running, showing no activity this long, no longer counts. 0 turns this off. */
   toolStallMinutes: number;
   /** A busy session with no activity for this long counts as finished. 0 turns this off. */
   stalledMinutes: number;
@@ -69,6 +74,8 @@ export interface SessionInfo {
   transcriptState: TranscriptState;
   /** Names of running tool processes; empty when processes were not inspected. */
   toolProcesses: string[];
+  /** Names of the other processes under the session (MCP servers, or a shell the app does not know). */
+  otherProcesses: string[];
   /** CPU % of helper processes (MCP servers etc.); null when not measured. */
   helperCpuPercent: number | null;
   processesChecked: boolean;

@@ -82,8 +82,12 @@
             <span data-i18n="set.waiting">Max wait for an answer</span>
             <span class="num"><input type="number" name="waitingMinutes" min="0" max="720" step="any" /><em data-i18n="unit.min">min</em></span>
           </label>
+          <label class="row" data-i18n-title="set.quietCommandTip">
+            <span data-i18n="set.quietCommand">Max quiet command</span>
+            <span class="num"><input type="number" name="quietCommandMinutes" min="0" max="1440" step="any" /><em data-i18n="unit.min">min</em></span>
+          </label>
           <label class="row" data-i18n-title="set.toolStallTip">
-            <span data-i18n="set.toolStall">Max stuck background</span>
+            <span data-i18n="set.toolStall">Max idle server</span>
             <span class="num"><input type="number" name="toolStallMinutes" min="0" max="1440" step="any" /><em data-i18n="unit.min">min</em></span>
           </label>
           <label class="row" data-i18n-title="set.stalledTip">

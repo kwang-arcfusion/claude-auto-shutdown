@@ -4,7 +4,7 @@ How Claude Auto Shutdown decides that Claude Code has finished, case by case, an
 
 ## Sources and overall rule
 
-The facts about Claude Code come from version 2.1.325 (Remote Control: 2.1.337): its program and real files on Windows. A newer version may change them; see [When Claude Code changes](#when-claude-code-changes).
+The facts about Claude Code come from version 2.1.325 (Remote Control: 2.1.337; command shells: 2.1.358): its program and real files on Windows. A newer version may change them; see [When Claude Code changes](#when-claude-code-changes).
 
 **The overall rule:** the PC shuts down only after all of these:
 
@@ -29,7 +29,10 @@ Anything the app cannot read keeps the PC on.
   - subagents: `subagents\agent-*.jsonl`
   - workflow agents: `subagents\workflows\<run>\agent-*.jsonl`
 - **The session's process tree** (PowerShell, only while watching):
-  - commands Claude started, with their CPU and disk/network I/O
+  - commands Claude started, with their CPU and disk/network I/O. Their shells are recognised by a marker in the command line: `shell-snapshots`, `__CLAUDE_MARK_PATH` (Claude Code 2.1.358, where the shell reads its command from a pipe) or `CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT`
+  - Git Bash's own process table (`ps.exe`). Windows loses the parent of programs started by Git Bash, so `timeout 900 node test.js` does not show under its shell; this table still has the link
+  - which processes listen on a TCP port (`netstat`), as servers do
+  - the variable `CLAUDE_PID` in the environment of processes outside every session. Claude Code gives it to each command it starts, so it names the session a detached program came from. No other variable is looked up
   - their output files in `%TEMP%\claude\<hash>\<sessionId>\tasks\`
 
 ## Cases
@@ -37,10 +40,16 @@ Anything the app cannot read keeps the PC on.
 | Case | What the app does | Test |
 |---|---|---|
 | Claude is answering: status `busy`, transcript growing | Working | overnight: normal night |
+| `busy` and silent, but a tool call (or a subagent's) still has no result, e.g. a long MCP call | Working for up to 3 h of silence (Claude Code 2.1.325 and later) | overnight: MCP call of 90 silent minutes; session tests |
 | Long thinking with nothing written | Working; finished only after 45 min with no activity at all | overnight: 25 minutes of silent thinking |
-| `busy`, but nothing at all for 45 min | Finished (stuck) | session: silence rule tests |
+| `busy`, no tool call open, and nothing at all for 45 min | Finished (stuck) | session: silence rule tests |
 | Long command (build, tests) | Working while it shows CPU, disk/network I/O, output or new processes | overnight: normal night |
-| Background command after the turn ends | Working while active; finished after 20 quiet minutes | overnight: busy background task; dev server |
+| Background command that ends by itself (a test, a build, a script) | Working until it ends, however quiet. Only after 3 h with no activity at all does it count as stuck | overnight: busy background task; silent for two hours; hangs for good |
+| Server left running (it listens on a port, `npm run dev`) | Working while active; no longer counts after 20 quiet minutes | overnight: dev server |
+| A test that opens ports itself | Told from a server by a time limit (`timeout 900 …`) or a test's name (`--test`, `smoke-x.cjs`, `app.spec.ts`, `pytest`): waited for like any test | processes: endsByItself |
+| Several commands at once | Each is judged by itself, so an idle server neither hides a quiet test nor keeps the PC on because of it | overnight: silent for two hours, next to an idle dev server; session tests |
+| Detached work (`nohup … &`, `Start-Process`) | Working while active; no longer counts after 20 quiet minutes, since tools also detach daemons that never end. One that is clearly a test is waited for like a test. Programs with a window (a browser Claude opened) do not count | overnight: work detached from Claude; processes: real snapshot tests |
+| Background command in a piped shell (Claude Code 2.1.358), or whose Windows parent has exited | Same: the shell is known by its marker, and its programs are linked to it with Git Bash's process table | overnight: long test run in a piped shell; processes: real snapshot tests |
 | Timed wait: `sleep 600`, `Start-Sleep -Seconds 600`, `timeout /t 600` | Waited out, up to 6 h, even with no CPU or output | overnight: background PowerShell Start-Sleep; detector: timed sleep |
 | A wait with no set length: a polling loop (`do { Start-Sleep 30 } until (…)`, `until [ -f x ]; do sleep 5; done`), `gh run watch`, `Wait-Process`, `docker wait` | Its own shell counts as active until it ends, up to 3 h. The shell is matched to its tool call by start time, so the wait never covers another process | overnight: PowerShell polling loop; detector: polling loop |
 | Status `shell` with a shell the app does not recognise | Judged by the activity of everything under the session | overnight: background download |
@@ -98,7 +107,9 @@ After an update, a changed format must not lead to a shutdown while Claude works
 | No status file, but a transcript still mid-turn and recent | Result is "unknown" until the max-silence time has passed |
 | A status file that cannot be read for a running process | Result is "unknown" |
 | A process that cannot be matched to its session | Session counts as working |
-| The process list cannot be read | Result is "unknown" |
+| The process list, or the process table of a Git Bash that Claude started, cannot be read | Result is "unknown" |
+
+When Claude is called idle, the log also names the processes still open under it. A shell in that list (`bash.exe`, `powershell.exe`) means Claude Code changed how it starts commands: update `TOOL_SIGNATURES` in `src/main/detector/tree.ts`.
 
 If a warning says "Claude Code may have been updated", run `npm run detect -- --full` to see what the detector reads.
 
@@ -106,11 +117,12 @@ If a warning says "Claude Code may have been updated", run `npm run detect -- --
 
 The app cannot see these:
 
-- **Detached processes.** Commands started with `nohup … &`, `Start-Process` or `start` leave the session's process tree, and a shutdown kills them.
-- **Work outside Windows processes.** This covers WSL (vmmem), Docker containers, remote machines and cloud jobs. Only a command that waits for them (and is still running) shows up. Their own CPU cannot tell either: Docker Desktop's processes used 9–50% CPU while idle on this PC, and the WSL VM reports none.
-- **Very quiet background work that is neither a timed wait nor a loop**, for example a single silent `docker run` job. It counts as stuck after 20 minutes. Raise "Max stuck background" if you run such jobs.
-- **A server left running (`npm run dev`) that keeps printing or using CPU.** A quiet one counts as stuck after 20 minutes and the PC shuts down; a busy one keeps it on.
-- **One MCP tool call or model response with nothing written for over 45 minutes.** It counts as stuck. Raise "Max silence" if that happens.
+- **Detached processes whose session has closed.** They are matched to a running session by its process id, so work left by a session that has ended, or restarted, is not seen.
+- **Work outside Windows processes.** This covers WSL (vmmem), Docker containers, remote machines and cloud jobs. Only a command that waits for them (and is still running) shows up, so `docker run` is waited for and `docker run -d` is not. Their own CPU cannot tell either: Docker Desktop's processes used 9–50% CPU while idle on this PC, and the WSL VM reports none.
+- **A command with no activity at all for over 3 hours**, for example a single silent `docker run` job. It counts as stuck: nothing on this PC tells it from one that hangs. Raise "Max quiet command" if you run such jobs.
+- **A test that opens a port, has no time limit and no test-like name.** It looks like a server, so it stops counting after 20 minutes with no activity. Raise "Max idle server" if you have those.
+- **A server left running (`npm run dev`) that keeps printing or using CPU.** A quiet one stops counting after 20 minutes and the PC shuts down; a busy one keeps it on.
+- **A model response with nothing written for over 45 minutes, or an MCP tool call for over 3 hours.** It counts as stuck. Raise "Max silence" or "Max quiet command" if that happens.
 - **Cron expressions with names** (`MON`, `JAN`). They are not read, so they do not keep the PC on.
 - **Claude desktop scheduled tasks**, which are separate from session `/loop` jobs.
 - **Auto-fix in the Claude desktop app.** The desktop app watches the PR itself and wakes the session, and it keeps no record this app can read. So a session waiting there counts as finished. Remote Control's own PR watch is covered.

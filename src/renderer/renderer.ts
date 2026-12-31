@@ -48,6 +48,7 @@ const NUMBER_FIELDS = [
   'idleConfirmMinutes',
   'countdownMinutes',
   'waitingMinutes',
+  'quietCommandMinutes',
   'toolStallMinutes',
   'stalledMinutes',
   'backgroundCpuPercent',

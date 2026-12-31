@@ -92,6 +92,7 @@ function fakeDetector(mode: string): Detector {
             lastActivityAt: now - 4 * 60_000,
             transcriptState: busy ? 'running' : 'ended',
             toolProcesses: [],
+            otherProcesses: [],
             helperCpuPercent: 0,
             processesChecked: true,
           },

@@ -291,6 +291,12 @@ export class Controller {
         if (this.idleSince === null) {
           this.idleSince = now;
           this.addLog('info', result.sessions.length > 0 ? 'log.idleStarted' : 'log.noSessions');
+          // What the verdict was based on: an unknown shell listed here means it was missed.
+          if (result.sessions.length > 0) {
+            const names = [...new Set(result.sessions.flatMap((s) => [...s.toolProcesses, ...s.otherProcesses]))];
+            if (names.length > 0) this.addLog('info', 'log.idleProcesses', { names: names.join(', ') });
+            else this.addLog('info', 'log.idleNoProcesses');
+          }
         }
         if (now - this.idleSince >= this.settings.idleConfirmMinutes * 60_000) this.startCountdown(now);
       } else if (this.idleSince !== null) {

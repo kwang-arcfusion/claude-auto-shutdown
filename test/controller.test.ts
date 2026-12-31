@@ -21,6 +21,7 @@ const busySession = (now: number, lastActivityAt = now): SessionInfo => ({
   lastActivityAt,
   transcriptState: 'running',
   toolProcesses: [],
+  otherProcesses: [],
   helperCpuPercent: null,
   processesChecked: false,
 });

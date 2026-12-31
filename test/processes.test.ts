@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { copyFileSync, existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
-import { ActivitySampler, parseSnapshotJson, procKey, type ProcInfo } from '../src/main/detector/processes';
+import { ActivitySampler, parseSnapshotJson, PowerShellSnapshotter, procKey, type ProcInfo } from '../src/main/detector/processes';
 import {
   classifyDescendants,
+  endsByItself,
   filetimeToMs,
   indexProcesses,
   isToolProcess,
@@ -28,12 +34,16 @@ const P = (pid: number, ppid: number, name: string, cmd = '', created = 1000 + p
 // Command lines as seen on Windows with Claude Code 2.1.325 (shortened).
 const BASH_TOOL =
   '"C:\\Program Files\\Git\\bin\\bash.exe" -c "source /c/Users/me/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true && eval \'sleep 50\'"';
+// Claude Code 2.1.358: the shell reads its command from a pipe (shortened).
+const PIPED_BASH_TOOL =
+  '"C:\\Program Files\\Git\\bin\\bash.exe" -c "(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )) && \\builtin printf . >> \\"$__CLAUDE_MARK_PATH\\" && IFS= \\builtin read -r -d \'\' __claude_bytes; eval \\"$__claude_line\\""';
 const POWERSHELL_TOOL =
   'C:\\WINDOWS\\System32\\cmd.exe /d /s /c ""C:\\WINDOWS\\System32\\chcp.com" 65001 >nul & "powershell.exe" -NoProfile -Command "$__claudeCodeScript = $env:CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT; Invoke-Expression -Command $__claudeCodeScript"';
 const MCP_SERVER = 'C:\\Users\\me\\.pencil\\mcp\\out\\mcp-server-windows-x64.exe --app visual_studio_code';
 
 test('tool signatures match the Bash and PowerShell tool shells but not MCP servers', () => {
   assert.equal(isToolProcess(P(1, 0, 'bash.exe', BASH_TOOL)), true);
+  assert.equal(isToolProcess(P(1, 0, 'bash.exe', PIPED_BASH_TOOL)), true);
   assert.equal(isToolProcess(P(1, 0, 'cmd.exe', POWERSHELL_TOOL)), true);
   assert.equal(isToolProcess(P(1, 0, 'mcp-server-windows-x64.exe', MCP_SERVER)), false);
   assert.equal(isToolProcess(P(1, 0, 'cmd.exe', 'cmd.exe /c npx -y some-mcp-server')), false);
@@ -61,6 +71,55 @@ test('classifyDescendants ignores children whose parent PID was reused', () => {
   const older = P(300, 100, 'bash.exe', BASH_TOOL, 4000); // created before the root process
   const { tools, helpers } = classifyDescendants(indexProcesses([root, older]), root);
   assert.equal(tools.length + helpers.length, 0);
+});
+
+test('classifyDescendants trusts a link from the Git Bash table, even to a parent with a newer process', () => {
+  const root = P(100, 1, 'claude.exe', '', 1000);
+  const shell = P(104, 100, 'bash.exe', PIPED_BASH_TOOL, 3000);
+  const node = { ...P(105, 104, 'node.exe', 'node test.js', 2000), linked: true };
+  const { tools } = classifyDescendants(indexProcesses([root, shell, node]), root);
+  assert.deepEqual(tools.map((p) => p.pid), [104, 105]);
+});
+
+test('classifyDescendants keeps commands apart, a detached program included', () => {
+  const root = P(100, 1, 'claude.exe', '', 1000);
+  const procs = [
+    root,
+    P(104, 100, 'bash.exe', BASH_TOOL, 1100),
+    P(105, 104, 'node.exe', 'node build.js', 1200),
+    P(106, 100, 'bash.exe', PIPED_BASH_TOOL, 1300),
+    { ...P(107, 100, 'node.exe', 'node train.js', 1400), linked: true, detached: true },
+    P(108, 107, 'python.exe', 'python step.py', 1500),
+    P(109, 100, 'mcp.exe', MCP_SERVER, 1600),
+  ];
+  const { commands, helpers } = classifyDescendants(indexProcesses(procs), root);
+  assert.deepEqual(commands.map((c) => [c.root.pid, c.procs.map((p) => p.pid)]).sort(), [[104, [104, 105]], [106, [106]], [107, [107, 108]]]);
+  assert.deepEqual(helpers.map((p) => p.pid), [109]);
+});
+
+test('endsByItself tells tests and builds from servers, daemons and empty shells', () => {
+  const shell = P(1, 0, 'bash.exe', PIPED_BASH_TOOL);
+  const run = (...procs: ProcInfo[]): boolean => endsByItself({ root: procs[0]!, procs });
+  const node = (cmd: string, more: Partial<ProcInfo> = {}): ProcInfo => ({ ...P(2, 1, 'node.exe', cmd), ...more });
+  const vite = '"C:\\Program Files\\nodejs\\node.exe" "C:\\work\\my-test-app\\node_modules\\vite\\bin\\vite.js" --host';
+
+  assert.equal(run(shell, node('node build.js')), true);
+  assert.equal(run(P(1, 0, 'cmd.exe', POWERSHELL_TOOL), P(2, 1, 'powershell.exe', 'powershell -Command x')), true);
+  assert.equal(run(shell, node(vite, { listening: true })), false); // a folder called test is no test
+  assert.equal(run(shell), false);
+
+  // Tests that open ports: known by a time limit or by name.
+  assert.equal(run(shell, P(3, 1, 'timeout.exe', '"C:\\Program Files\\Git\\usr\\bin\\timeout.exe" 1500 node run.cjs'), node('node run.cjs', { listening: true })), true);
+  for (const cmd of ['node scripts/smoke-teach-mode.cjs', 'node --test', 'node test/v2/git.test.ts', 'cmd /c pnpm test:e2e', 'python -m pytest']) {
+    assert.equal(run(shell, node(cmd, { listening: true })), true, cmd);
+  }
+  for (const cmd of ['node scripts/dev.mjs', 'node latest.js', 'node server.js --contest', 'next start']) {
+    assert.equal(run(shell, node(cmd, { listening: true })), false, cmd);
+  }
+
+  // Detached: usually a daemon, unless it is clearly a test.
+  assert.equal(run(node('node daemon.js', { detached: true })), false);
+  assert.equal(run(node('node --test', { detached: true })), true);
 });
 
 test('processMatchesSession compares procStart with the creation time', () => {
@@ -151,4 +210,89 @@ test('ActivitySampler does not compare with a snapshot that is too old', () => {
   const sampler = new ActivitySampler();
   sampler.update({ at: 0, procs: [] }, 1_000);
   assert.equal(sampler.update({ at: 5_000, procs: [] }, 1_000), null);
+});
+
+const GIT_BASH = 'C:\\Program Files\\Git\\bin\\bash.exe';
+const scriptDir = (): string => mkdtempSync(path.join(os.tmpdir(), 'cas-snap-'));
+
+test('the real snapshot finds a command under Git Bash whose Windows parent has exited', { skip: !existsSync(GIT_BASH) }, async () => {
+  const busy = "process.stdout.write('ready');const t=Date.now();while(Date.now()-t<20000);";
+  const shell = spawn(GIT_BASH, ['-c', `timeout 30 "$NODE" -e "$CODE"; echo end`], {
+    env: { ...process.env, NODE: process.execPath, CODE: busy },
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
+  });
+  let nodePid = 0;
+  try {
+    await new Promise((resolve) => shell.stdout.once('data', resolve));
+    const { procs } = await new PowerShellSnapshotter(scriptDir()).take([shell.pid!]);
+    const root = procs.find((p) => p.pid === shell.pid)!;
+    const { tools, helpers } = classifyDescendants(indexProcesses(procs), root);
+    const under = [...tools, ...helpers];
+    nodePid = under.find((p) => p.name === 'node.exe')?.pid ?? 0;
+    assert.ok(nodePid > 0, `node.exe not found among ${under.map((p) => p.name).join(', ')}`);
+    assert.ok(under.some((p) => p.name === 'timeout.exe' && p.linked), 'timeout.exe should be linked to its shell');
+  } finally {
+    if (nodePid) process.kill(nodePid);
+    shell.kill();
+  }
+});
+
+test('the real snapshot fails, rather than miss commands, when the Git Bash table cannot be read', { skip: process.platform !== 'win32' }, async () => {
+  const dir = scriptDir();
+  const exe = path.join(dir, 'ping.exe');
+  copyFileSync(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'ping.exe'), exe);
+  writeFileSync(path.join(dir, 'msys-2.0.dll'), ''); // looks like a Git Bash folder, but has no ps.exe
+  const child = spawn(exe, ['-n', '30', '127.0.0.1'], { stdio: 'ignore', windowsHide: true });
+  try {
+    await assert.rejects(new PowerShellSnapshotter(scriptDir()).take([child.pid!]), /ps\.exe/);
+  } finally {
+    child.kill();
+  }
+});
+
+test('the real snapshot finds detached work by the session it came from, but not windowed programs', { skip: process.platform !== 'win32' }, async () => {
+  const sleeper = 'setTimeout(() => {}, 30000)';
+  // Stands in for a Claude Code session: its commands inherit CLAUDE_PID.
+  const session = spawn(process.execPath, ['-e', sleeper], { stdio: 'ignore', windowsHide: true });
+  const env = { ...process.env, CLAUDE_PID: String(session.pid), CODE: sleeper, NODE: process.execPath };
+  // Start-Process, from a shell that then exits: the program is left without a parent.
+  const start = (program: string, args: string): Promise<number> =>
+    new Promise((resolve, reject) => {
+      const script = `(Start-Process -PassThru -WindowStyle Hidden ${program} ${args}).Id`;
+      const shell = spawn('powershell.exe', ['-NoProfile', '-Command', script], { env, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+      let out = '';
+      shell.stdout.on('data', (chunk: Buffer) => (out += chunk.toString()));
+      shell.on('close', () => (Number(out) > 0 ? resolve(Number(out)) : reject(new Error(`no pid: ${out}`))));
+    });
+  const started: number[] = [];
+  try {
+    const [detached, windowed] = await Promise.all([start('$env:NODE', `-ArgumentList '-e','"${sleeper}"'`), start('charmap.exe', '')]);
+    started.push(detached, windowed);
+    const { procs } = await new PowerShellSnapshotter(scriptDir()).take([session.pid!]);
+    const root = procs.find((p) => p.pid === session.pid)!;
+    const { commands } = classifyDescendants(indexProcesses(procs), root);
+    assert.deepEqual(commands.map((c) => c.root.pid), [detached]);
+    assert.equal(commands[0]!.root.detached, true);
+    // Another session does not get it.
+    const other = await new PowerShellSnapshotter(scriptDir()).take([process.pid]);
+    assert.ok(!other.procs.some((p) => p.pid === detached));
+  } finally {
+    for (const pid of started) try { process.kill(pid); } catch { /* already gone */ }
+    session.kill();
+  }
+});
+
+test('the real snapshot sees which processes listen on a port', { skip: process.platform !== 'win32' }, async () => {
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const quiet = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore', windowsHide: true });
+  try {
+    const { procs } = await new PowerShellSnapshotter(scriptDir()).take([process.pid]);
+    assert.equal(procs.find((p) => p.pid === process.pid)?.listening, true);
+    assert.equal(procs.find((p) => p.pid === quiet.pid)?.listening, undefined);
+  } finally {
+    quiet.kill();
+    server.close();
+  }
 });

@@ -32,6 +32,9 @@ const clock = (ms: number): string => new Date(ms).toTimeString().slice(0, 8);
 const bashTool = (cmd: string): string =>
   `"C:\\Program Files\\Git\\bin\\bash.exe" -c "source /c/Users/me/.claude/shell-snapshots/snapshot-bash-1.sh && eval '${cmd}'"`;
 
+/** Claude Code 2.1.358: the shell reads its command from a pipe, so the command line does not show it. */
+const PIPED_BASH_TOOL = '"C:\\Program Files\\Git\\bin\\bash.exe" -c "... >> \\"$__CLAUDE_MARK_PATH\\" && ... eval \\"$__claude_line\\""';
+
 type Status = 'busy' | 'idle' | 'shell' | 'waiting';
 
 interface FakeSession {
@@ -75,7 +78,11 @@ class Night {
   private nextId = 1;
   private nextPollAt = NIGHT_START;
 
-  constructor(overrides: Partial<Settings> = {}) {
+  constructor(
+    overrides: Partial<Settings> = {},
+    /** Claude Code version in the status files; without one, prompts are guessed. */
+    private readonly version?: string,
+  ) {
     mkdirSync(path.join(this.dir, 'sessions'));
     // The expected times below were worked out with a 10-minute confirm and a 20-minute countdown.
     this.settings = { ...DEFAULT_SETTINGS, idleConfirmMinutes: 10, countdownMinutes: 20, ...overrides };
@@ -211,6 +218,42 @@ class Night {
       });
     }
     this.toolResult(pid, id, 'Command running in background');
+  }
+
+  /**
+   * As on Claude Code 2.1.358: a quiet shell that shows neither marker nor command, with the real
+   * work in a program below it that only the Git Bash table links to that shell.
+   */
+  pipedBackgroundStart(pid: number, program: string, cpuShare: number, more: Partial<ProcInfo> = {}): void {
+    const id = this.callTool(pid, 'Bash');
+    const created = msToFiletime(this.now);
+    const idle = { ioPerSec: 0, cpuTicks: 0, ioBytes: 0, lastAt: this.now };
+    const shell = { pid: this.nextPid++, ppid: pid, name: 'bash.exe', created, cmd: PIPED_BASH_TOOL };
+    const work = { pid: this.nextPid++, ppid: shell.pid, name: 'node.exe', created, cmd: program, linked: true, ...more };
+    this.tools.set(pid, [...(this.tools.get(pid) ?? []), { proc: shell, cpuShare: 0, ...idle }, { proc: work, cpuShare, ...idle }]);
+    this.toolResult(pid, id, 'Command running in background');
+  }
+
+  /** A program a command detached (`nohup … &`, `Start-Process`): the turn goes on without it. */
+  detachedStart(pid: number, program: string, cpuShare: number): void {
+    const proc = { pid: this.nextPid++, ppid: pid, name: 'python.exe', created: msToFiletime(this.now), cmd: program, linked: true, detached: true };
+    this.tools.set(pid, [...(this.tools.get(pid) ?? []), { proc, cpuShare, ioPerSec: 0, cpuTicks: 0, ioBytes: 0, lastAt: this.now }]);
+  }
+
+  /** One background command ends; the others keep running. */
+  endProgram(pid: number, program: string): void {
+    const tools = this.tools.get(pid) ?? [];
+    const shell = tools.find((t) => t.proc.cmd === program)!.proc.ppid;
+    this.tools.set(pid, tools.filter((t) => t.proc.pid !== shell && t.proc.ppid !== shell));
+  }
+
+  /** An MCP tool call that writes nothing until its result arrives. */
+  slowToolStart(pid: number): void {
+    this.callTool(pid, 'mcp__db__migrate');
+  }
+
+  slowToolEnd(pid: number): void {
+    this.toolResult(pid, this.lastToolUse.get(pid)!);
   }
 
   backgroundEnd(pid: number): void {
@@ -437,7 +480,7 @@ class Night {
         updatedAt: s.statusUpdatedAt,
         ...(s.bridgeSessionId
           ? { entrypoint: 'sdk-cli', version: '2.1.337', bridgeSessionId: s.bridgeSessionId }
-          : { entrypoint: 'claude-desktop' }),
+          : { entrypoint: 'claude-desktop', version: this.version }),
         kind: 'interactive',
       }),
     );
@@ -549,6 +592,26 @@ test('a busy background task keeps the machine on after the turn ends, and Claud
   night.expectShutdownBetween('02:10', '02:12');
 });
 
+test('a long test run in a piped shell (Claude Code 2.1.358) keeps the machine on after the turn ends', async () => {
+  const night = new Night();
+  night
+    .at('23:00', () => start(night))
+    .working(100, '23:00', '00:00')
+    .at('00:00', () => night.pipedBackgroundStart(100, 'node --test work-git-submodules.test.ts', 0.5))
+    .at('00:01', () => night.reply(100))
+    .at('01:20', () => {
+      night.backgroundEnd(100);
+      night.prompt(100);
+    })
+    .at('01:25', () => night.reply(100));
+  await night.run();
+  night.expectNoCountdownBefore('01:25');
+  night.expectShutdownBetween('01:55', '01:57');
+  // The log says what was still open when Claude was called idle.
+  const seen = night.controller.state().log.find((entry) => entry.code === 'log.idleProcesses');
+  assert.equal(seen?.params?.names, 'mcp-server.exe');
+});
+
 test('Claude starting again during the countdown cancels it', async () => {
   const night = new Night();
   night
@@ -653,12 +716,67 @@ test('with every timeout turned off, an unanswered prompt keeps the machine on a
 
 // ---- background tasks ----------------------------------------------------------------------
 
-test('a background dev server that just sits there counts as hung after 20 quiet minutes', async () => {
+test('a test run that is silent for two hours is waited for until it ends, next to an idle dev server', async () => {
   const night = new Night();
   night
     .at('23:00', () => start(night))
     .working(100, '23:00', '23:30')
-    .at('23:30', () => night.backgroundStart(100, 'npm run dev', { cpuShare: 0 }))
+    .at('23:30', () => {
+      night.pipedBackgroundStart(100, 'node node_modules/vite/bin/vite.js', 0, { listening: true });
+      night.pipedBackgroundStart(100, 'node wait-for-results.js', 0);
+    })
+    .at('23:31', () => night.reply(100))
+    .at('01:30', () => {
+      night.endProgram(100, 'node wait-for-results.js');
+      night.prompt(100);
+    })
+    .at('01:32', () => night.reply(100));
+  await night.run();
+  night.expectNoCountdownBefore('01:32');
+  // Then only the server is left, which counts for 20 idle minutes after the turn.
+  night.expectShutdownBetween('02:22', '02:24');
+});
+
+test('a command that hangs for good keeps it on for 3 quiet hours, not all night', async () => {
+  const night = new Night();
+  night
+    .at('23:00', () => start(night))
+    .at('23:10', () => night.pipedBackgroundStart(100, 'node stuck.js', 0))
+    .at('23:11', () => night.reply(100));
+  await night.run();
+  night.expectShutdownBetween('02:40', '02:43');
+});
+
+test('work detached from Claude (nohup, Start-Process) is waited for while it is active', async () => {
+  const night = new Night();
+  night
+    .at('23:00', () => start(night))
+    .at('23:10', () => night.detachedStart(100, 'python train.py', 0.9))
+    .at('23:11', () => night.reply(100))
+    .at('02:00', () => night.backgroundEnd(100));
+  await night.run();
+  night.expectNoCountdownBefore('02:00');
+  night.expectShutdownBetween('02:30', '02:32');
+});
+
+test('an MCP call that takes 90 silent minutes is waited for', async () => {
+  const night = new Night({}, '2.1.358');
+  night
+    .at('23:00', () => start(night))
+    .at('23:10', () => night.slowToolStart(100))
+    .at('00:40', () => night.slowToolEnd(100))
+    .at('00:41', () => night.reply(100));
+  await night.run();
+  night.expectNoCountdownBefore('00:41');
+  night.expectShutdownBetween('01:11', '01:13');
+});
+
+test('a background dev server that just sits there stops counting after 20 quiet minutes', async () => {
+  const night = new Night();
+  night
+    .at('23:00', () => start(night))
+    .working(100, '23:00', '23:30')
+    .at('23:30', () => night.pipedBackgroundStart(100, 'node node_modules/vite/bin/vite.js', 0, { listening: true }))
     .at('23:31', () => night.reply(100));
   await night.run();
   night.expectNoCountdownBefore('23:51');
