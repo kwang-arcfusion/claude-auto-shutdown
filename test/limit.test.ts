@@ -8,8 +8,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { ClaudeDetector } from '../src/main/detector/claude';
 import type { ProcInfo } from '../src/main/detector/processes';
-import { evaluateSession, type EvaluateInput, type ProcessFacts, type SessionFile } from '../src/main/detector/session';
-import { analyzeTranscriptLines } from '../src/main/detector/transcript';
+import { evaluateSession, LIMIT_GRACE_MS, type EvaluateInput, type ProcessFacts, type SessionFile } from '../src/main/detector/session';
+import { analyzeTranscriptLines, type BackgroundTask } from '../src/main/detector/transcript';
 import { render } from '../src/shared/i18n';
 import { DEFAULT_SETTINGS } from '../src/shared/settings';
 
@@ -110,4 +110,45 @@ test('a forked session writing its subagents under the original session folder i
   utimesSync(agent, (now - 60 * MIN) / 1000, (now - 60 * MIN) / 1000);
   const quiet = await detector.detect({ ...DEFAULT_SETTINGS });
   assert.equal(quiet.sessions[0]!.verdict, 'stalled');
+});
+
+test('the reset time is read from the number Claude Code writes, or else from the text', () => {
+  const at = new Date(2026, 11, 28, 22, 0, 25);
+  const reset = new Date(2026, 11, 28, 23, 40).getTime();
+  const entry = (more: object, text = "You've hit your 5-hour limit · resets 11:40pm (Asia/Bangkok)"): string =>
+    line({ type: 'assistant', isApiErrorMessage: true, error: 'rate_limit', timestamp: at.toISOString(), message: { stop_reason: 'stop_sequence', content: [{ type: 'text', text }] }, ...more });
+  const resetOf = (more: object, text?: string): number | null => analyzeTranscriptLines([prompt, entry(more, text)]).limitResetsAt;
+  assert.equal(resetOf({ quotaLimits: { resetsAt: reset / 1000 } }, 'limit'), reset);
+  assert.equal(resetOf({ apiErrorParams: { rate_limit_info: { resetsAt: reset / 1000 } } }, 'limit'), reset);
+  assert.equal(resetOf({}), reset);
+  assert.equal(resetOf({}, 'limit · resets 1am'), new Date(2026, 11, 29, 1).getTime()); // after midnight
+  assert.equal(resetOf({}, 'weekly limit · resets Jan 3, 5pm (Asia/Bangkok)'), null);
+  assert.equal(resetOf({ error: 'overloaded', quotaLimits: { resetsAt: reset / 1000 } }), null);
+  assert.equal(analyzeTranscriptLines([entry({}), prompt]).limitResetsAt, null); // Claude went on
+});
+
+test('a usage limit that resets soon is waited for; one days ahead is not', () => {
+  const at = (resetsAt: number, file: Partial<SessionFile> = {}, more: Partial<EvaluateInput> = {}) =>
+    evaluateSession(input(file, { stoppedByError: 'limit', limitResetsAt: resetsAt, ...more }));
+  const waits = at(NOW + 100 * MIN);
+  assert.equal(waits.verdict, 'scheduled');
+  assert.equal(waits.blocksShutdown, true);
+  assert.equal(waits.needsProcessCheck, false);
+  assert.match(render('en', waits.reason), /^Usage limit reached: Claude continues after it resets at \d\d:\d\d$/);
+  assert.equal(at(NOW - LIMIT_GRACE_MS + 1).verdict, 'scheduled');
+  assert.equal(at(NOW - LIMIT_GRACE_MS).verdict, 'stopped');
+  assert.equal(at(NOW + 3 * 24 * 60 * MIN).verdict, 'stopped');
+  // A terminal shows a dialog (status "waiting"); Claude goes on after the reset all the same.
+  const dialog = { status: 'waiting', waitingFor: 'dialog open', statusUpdatedAt: NOW - 60 * MIN };
+  assert.equal(at(NOW + 100 * MIN, dialog).verdict, 'scheduled');
+  assert.equal(at(NOW + 3 * 24 * 60 * MIN, dialog).verdict, 'stalled');
+});
+
+test('a workflow or agent paused by a usage limit is waited for, but not the leftovers of an ended one', () => {
+  const agent: BackgroundTask = { id: 'w2', kind: 'agent', tool: 'Workflow', at: NOW - 90 * MIN };
+  const paused = { agentLimitResets: [NOW - 60 * MIN, NOW + 60 * MIN] };
+  const quiet = { lastActivityAt: NOW - 80 * MIN };
+  assert.equal(evaluateSession(input({ version: '2.1.358', status: 'busy', statusUpdatedAt: NOW - 90 * MIN }, { ...paused, ...quiet })).verdict, 'scheduled');
+  assert.equal(evaluateSession(input({ version: '2.1.358' }, { ...paused, tasks: [agent] })).verdict, 'scheduled');
+  assert.equal(evaluateSession(input({ version: '2.1.358' }, paused)).verdict, 'idle');
 });

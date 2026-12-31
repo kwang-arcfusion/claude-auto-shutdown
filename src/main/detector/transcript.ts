@@ -61,6 +61,8 @@ export interface CronJob {
   cron: string;
   recurring: boolean;
   createdAt: number;
+  /** When Claude Code deletes a recurring job (ms), if the result of CronCreate said so. */
+  expiresAt?: number;
 }
 
 function resultText(block: Record<string, unknown>): string {
@@ -111,36 +113,28 @@ function endsTurn(entry: Entry): boolean {
   return isInterrupt(entry);
 }
 
-/**
- * Works out from the end of a transcript whether the last turn has finished.
- * Metadata entries (titles, modes, attachments, ...) are skipped.
- */
-export function classifyTranscriptLines(lines: readonly string[]): TranscriptState {
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const entry = parseEntry(lines[i]!);
-    if (!entry) continue;
-    switch (entry.type) {
-      case 'system':
-        if (ENDED_SYSTEM_SUBTYPES.has(String(entry.subtype))) return 'ended';
-        continue;
-      case 'assistant':
-        return endsTurn(entry) ? 'ended' : 'running';
-      case 'user':
-        if (entry.isMeta === true) continue;
-        return isInterrupt(entry) ? 'ended' : 'running';
-      default:
-        if (RUNNING_TYPES.has(entry.type)) return 'running';
-        continue;
-    }
-  }
-  return 'unknown';
-}
-
 export interface PendingTool {
   id: string;
   name: string;
   /** When the call was written (ms), if the entry had a timestamp. */
   at: number | null;
+}
+
+/**
+ * Work that goes on after its tool call returned, as the transcript announces it:
+ * - "command": a background shell (Bash, PowerShell, a Monitor's script). Its processes are under the session;
+ * - "socket": a Monitor on a WebSocket, inside Claude Code itself: no process;
+ * - "mcp": an MCP call the server runs as a background task: no process on this PC, maybe;
+ * - "agent": a background agent or workflow.
+ */
+export interface BackgroundTask {
+  id: string;
+  kind: 'command' | 'socket' | 'mcp' | 'agent';
+  /** The tool that started it. */
+  tool: string;
+  at: number;
+  /** A Monitor stops by itself at this time (ms). */
+  endsAt?: number;
 }
 
 export interface TranscriptInfo {
@@ -153,7 +147,7 @@ export interface TranscriptInfo {
   waits: TimedWait[];
   /** CronCreate jobs created and not deleted in the part that was read. */
   crons: CronJob[];
-  /** Job ids deleted with CronDelete in the part that was read. */
+  /** Job ids deleted with CronDelete, or missing from a later CronList, in the part that was read. */
   deletedCrons: string[];
   /** Remote Control schedules and subscriptions made, changed or ended, in order. */
   remote: RemoteOp[];
@@ -161,6 +155,10 @@ export interface TranscriptInfo {
   lastPromptAt: number | null;
   /** The last turn ended with an API error (usage limit, overload...): its text. */
   endedWithError: string | null;
+  /** That error is a usage limit: when it resets (ms). */
+  limitResetsAt: number | null;
+  /** Background work announced, with no end recorded yet. */
+  tasks: BackgroundTask[];
 }
 
 export const emptyTranscriptInfo = (): TranscriptInfo => ({
@@ -173,88 +171,288 @@ export const emptyTranscriptInfo = (): TranscriptInfo => ({
   remote: [],
   lastPromptAt: null,
   endedWithError: null,
+  limitResetsAt: null,
+  tasks: [],
 });
 
-export function analyzeTranscriptLines(lines: readonly string[]): TranscriptInfo {
-  const pending = new Map<string, PendingTool>();
-  const remoteCalls = new Map<string, RemoteCall>();
-  const remote: RemoteOp[] = [];
-  const cronCalls = new Map<string, { cron: string; at: number | null }>();
-  const crons = new Map<string, CronJob>();
-  const deletedCrons: string[] = [];
-  let scheduledWakeAt: number | null = null;
-  const waits: TimedWait[] = [];
-  let lastError: string | null = null;
-  let lastPromptAt: number | null = null;
-  for (const line of lines) {
+const objectOf = (value: unknown): Record<string, unknown> => (value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {});
+
+/**
+ * When the usage limit behind an API error resets. Claude Code 2.1.358 writes it as a number (seconds):
+ * {"apiError":"usage_limit_reached","apiErrorParams":{"rate_limit_info":{"resetsAt":1798476000,...}},
+ *  "quotaLimits":{"resetsAt":1798476000,...}}. Without one, the text is read: "resets 11:40pm".
+ */
+function limitResetTime(entry: Entry, text: string, at: number | null): number | null {
+  if (entry.error !== 'rate_limit' && entry.apiError !== 'usage_limit_reached') return null;
+  for (const source of [objectOf(entry.quotaLimits), objectOf(objectOf(entry.apiErrorParams).rate_limit_info)]) {
+    const value = source.resetsAt;
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value < 1e12 ? value * 1000 : value;
+  }
+  const match = /\bresets (\d{1,2})(?::(\d{2}))?\s*([ap])m\b/i.exec(text);
+  if (!match || at === null) return null;
+  const reset = new Date(at);
+  reset.setHours((Number(match[1]) % 12) + (match[3]!.toLowerCase() === 'p' ? 12 : 0), Number(match[2] ?? 0), 0, 0);
+  if (reset.getTime() <= at) reset.setDate(reset.getDate() + 1);
+  return reset.getTime();
+}
+
+/** A background task's status in a notification that does not mean it is over. */
+const TASK_GOES_ON = /^(?:running|working|pending|paused|in[_-]progress|input[_-]required)$/i;
+/** Notifications without a status that still end a task: a copied conversation's work, a Monitor, an MCP task. */
+const TASK_OVER = /belongs to the original conversation|\[WebSocket closed|\[Monitor expired|stopped checking on a background MCP task/;
+
+/** The text of an entry that can carry a <task-notification>: queued, delivered mid-turn, or as a prompt. */
+function noticeText(entry: Entry): string {
+  let text = '';
+  if (entry.type === 'queue-operation') text = typeof entry.content === 'string' ? entry.content : '';
+  else if (entry.type === 'attachment') text = String(objectOf(entry.attachment).prompt ?? '');
+  else if (entry.type === 'user') text = firstText(entry);
+  return text.includes('<task-notification>') ? text : '';
+}
+
+/** Ids (of the task and of the call that started it) of background work that a notification ends. */
+function endedTasks(text: string): string[] {
+  const ids: string[] = [];
+  for (const [, body = ''] of text.matchAll(/<task-notification>([\s\S]*?)<\/task-notification>/g)) {
+    const field = (name: string): string | undefined => new RegExp(`<${name}>\\s*([^<]*?)\\s*</${name}>`).exec(body)?.[1];
+    const status = field('status');
+    if (status !== undefined ? TASK_GOES_ON.test(status) : !TASK_OVER.test(body)) continue;
+    for (const id of [field('task-id'), field('tool-use-id')]) if (id) ids.push(id);
+  }
+  return ids;
+}
+
+/** Entry types that matter here. Every other one is skipped, or known by its type alone. */
+const READ_TYPES = new Set(['assistant', 'user', 'system', 'queue-operation', 'attachment']);
+
+/** A tool call whose result has not been read yet. */
+interface Call {
+  name: string;
+  input: Record<string, unknown>;
+  at: number | null;
+}
+
+/** Follows a transcript entry by entry, in order. */
+export class TranscriptAnalyzer {
+  private state: TranscriptState = 'unknown';
+  private readonly pending = new Map<string, PendingTool>();
+  private readonly calls = new Map<string, Call>();
+  private readonly remoteCalls = new Map<string, RemoteCall>();
+  private readonly remote: RemoteOp[] = [];
+  private readonly crons = new Map<string, CronJob>();
+  private readonly deletedCrons = new Set<string>();
+  private readonly tasks = new Map<string, BackgroundTask & { ids: string[] }>();
+  /** Ended tasks and their calls: a quick one can end before its call's result is written. */
+  private readonly ended = new Set<string>();
+  private scheduledWakeAt: number | null = null;
+  private waits: TimedWait[] = [];
+  private lastError: string | null = null;
+  private limitResetsAt: number | null = null;
+  private lastPromptAt: number | null = null;
+
+  /** Adds one line; false when it is not a complete entry (cut off, or still being written). */
+  addLine(line: string): boolean {
     const entry = parseEntry(line);
-    if (!entry) continue;
-    // An API error ends the turn as an assistant entry (isApiErrorMessage, e.g. a 429 "You've hit
-    // your 5-hour limit"); any later reply or prompt means Claude went on.
-    if (entry.type === 'assistant') lastError = entry.isApiErrorMessage === true ? firstText(entry).replace(/\s+/g, ' ').trim().slice(0, 140) || 'API error' : null;
-    else if (entry.type === 'user' && entry.isMeta !== true && !blocksOf(entry).some((b) => b.type === 'tool_result')) lastError = null;
+    if (entry) this.add(entry);
+    return entry !== null;
+  }
+
+  /**
+   * Adds the line in `data` from `start` to `end`. The biggest entries by far (whole model requests)
+   * start with their type, which is all that matters about them: they are not parsed.
+   */
+  addBytes(data: Buffer, start: number, end: number): boolean {
+    const type = /^\{"type":"([\w-]+)"/.exec(data.toString('latin1', start, Math.min(end, start + 64)))?.[1];
+    if (type !== undefined && !READ_TYPES.has(type)) {
+      if (RUNNING_TYPES.has(type)) this.state = 'running';
+      return true;
+    }
+    return this.addLine(data.toString('utf8', start, end));
+  }
+
+  private add(entry: Entry): void {
+    if (RUNNING_TYPES.has(entry.type)) {
+      this.state = 'running';
+      return;
+    }
+    if (!READ_TYPES.has(entry.type)) return;
     const parsed = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : Number.NaN;
     const at = Number.isFinite(parsed) ? parsed : null;
-    const isPrompt =
-      entry.type === 'user' &&
-      entry.isMeta !== true &&
-      entry.isCompactSummary !== true &&
-      !isInterrupt(entry) &&
-      !blocksOf(entry).some((b) => b.type === 'tool_result');
-    if (isPrompt && at !== null) lastPromptAt = at;
-    if (entry.type === 'assistant') {
-      for (const block of blocksOf(entry)) {
-        if (block.type !== 'tool_use' || typeof block.id !== 'string') continue;
-        const name = typeof block.name === 'string' ? block.name : '';
-        const input = (block.input !== null && typeof block.input === 'object' ? block.input : {}) as Record<string, unknown>;
-        pending.set(block.id, { id: block.id, name, at });
-        const remoteName = remoteTool(name);
-        if (remoteName !== null) {
-          remoteCalls.set(block.id, { tool: remoteName, input, at });
-        } else if (name === 'ScheduleWakeup') {
-          const delay = Number(input.delaySeconds);
-          if (input.stop === true) scheduledWakeAt = null;
-          else if (at !== null && Number.isFinite(delay)) scheduledWakeAt = at + Math.min(3600, Math.max(60, delay)) * 1000;
-        } else if (name === 'CronCreate' && typeof input.cron === 'string') {
-          cronCalls.set(block.id, { cron: input.cron, at });
-        } else if (name === 'CronDelete' && typeof input.id === 'string') {
-          crons.delete(input.id);
-          deletedCrons.push(input.id);
-        } else if (COMMAND_TOOLS.has(name) && typeof input.command === 'string' && at !== null) {
-          const seconds = Math.max(timedWaitSeconds(input.command), openEndedWait(input.command) ? MAX_OPEN_WAIT_SECONDS : 0);
-          if (seconds > 0) waits.push({ at, endsAt: at + seconds * 1000 });
-        }
+    for (const id of endedTasks(noticeText(entry))) this.endTask(id);
+    if (entry.type === 'queue-operation' || entry.type === 'attachment') return;
+
+    const over = endsTurn(entry);
+    if (entry.type === 'system') {
+      if (over) this.state = 'ended';
+    } else if (entry.type === 'assistant' || entry.isMeta !== true) {
+      this.state = over ? 'ended' : 'running';
+    }
+    const hasResults = entry.type === 'user' && blocksOf(entry).some((b) => b.type === 'tool_result');
+    // An API error ends the turn as an assistant entry (isApiErrorMessage, e.g. a 429 "You've hit
+    // your 5-hour limit"); any later reply or prompt means Claude went on.
+    if (entry.type === 'assistant' && entry.isApiErrorMessage === true) {
+      const text = firstText(entry).replace(/\s+/g, ' ').trim();
+      this.lastError = text.slice(0, 140) || 'API error';
+      this.limitResetsAt = limitResetTime(entry, text, at);
+    } else if (entry.type === 'assistant' || (entry.type === 'user' && entry.isMeta !== true && !hasResults)) {
+      this.lastError = null;
+      this.limitResetsAt = null;
+    }
+    const isPrompt = entry.type === 'user' && entry.isMeta !== true && entry.isCompactSummary !== true && !isInterrupt(entry) && !hasResults;
+    if (isPrompt && at !== null) this.lastPromptAt = at;
+    if (entry.type === 'assistant') this.addCalls(entry, at);
+    else if (hasResults) this.addResults(entry, at);
+    if (over) this.pending.clear(); // calls left from an interrupted turn no longer matter
+  }
+
+  private addCalls(entry: Entry, at: number | null): void {
+    for (const block of blocksOf(entry)) {
+      if (block.type !== 'tool_use' || typeof block.id !== 'string') continue;
+      const name = typeof block.name === 'string' ? block.name : '';
+      const input = objectOf(block.input);
+      this.pending.set(block.id, { id: block.id, name, at });
+      const remoteName = remoteTool(name);
+      if (remoteName !== null) {
+        this.remoteCalls.set(block.id, { tool: remoteName, input, at });
+        continue;
       }
-    } else if (entry.type === 'user') {
-      for (const block of blocksOf(entry)) {
-        if (block.type !== 'tool_result' || typeof block.tool_use_id !== 'string') continue;
-        pending.delete(block.tool_use_id);
-        const remoteCall = remoteCalls.get(block.tool_use_id);
-        if (remoteCall) remote.push(...remoteOps(remoteCall, resultText(block), block.is_error === true, block.tool_use_id));
-        const call = cronCalls.get(block.tool_use_id);
-        if (call && block.is_error !== true) {
-          // "Scheduled recurring job <id> (...)" / "Scheduled one-shot task <id> (...)"
-          const text = resultText(block);
-          const match = /Scheduled (recurring job|one-shot task) (\S+) \(/.exec(text);
-          const id = match?.[2] ?? block.tool_use_id;
-          crons.set(id, { id, cron: call.cron, recurring: match ? match[1] === 'recurring job' : true, createdAt: call.at ?? at ?? 0 });
+      if (name === 'ScheduleWakeup') {
+        const delay = Number(input.delaySeconds);
+        if (input.stop === true) this.scheduledWakeAt = null;
+        else if (at !== null && Number.isFinite(delay)) this.scheduledWakeAt = at + Math.min(3600, Math.max(60, delay)) * 1000;
+        continue;
+      }
+      if (name === 'CronDelete' && typeof input.id === 'string') {
+        this.dropCron(input.id);
+        continue;
+      }
+      // Kept until the result comes; of the input, only what is needed then.
+      this.calls.set(block.id, { name, at, input: { cron: input.cron, ws: input.ws, task_id: input.task_id ?? input.shell_id } });
+      if (COMMAND_TOOLS.has(name) && typeof input.command === 'string' && at !== null) {
+        const seconds = Math.max(timedWaitSeconds(input.command), openEndedWait(input.command) ? MAX_OPEN_WAIT_SECONDS : 0);
+        if (seconds > 0) {
+          this.waits = this.waits.filter((w) => w.endsAt > at - 60 * 60_000); // a day-long session makes thousands
+          this.waits.push({ at, endsAt: at + seconds * 1000 });
         }
       }
     }
-    if (endsTurn(entry)) pending.clear(); // calls left from an interrupted turn no longer matter
   }
-  return {
-    state: classifyTranscriptLines(lines),
-    pendingTools: [...pending.values()],
-    scheduledWakeAt,
-    waits,
-    crons: [...crons.values()],
-    deletedCrons,
-    remote,
-    lastPromptAt,
-    endedWithError: lastError,
-  };
+
+  private addResults(entry: Entry, at: number | null): void {
+    const structured = objectOf(entry.toolUseResult); // one per entry, for its only result
+    for (const block of blocksOf(entry)) {
+      if (block.type !== 'tool_result' || typeof block.tool_use_id !== 'string') continue;
+      const id = block.tool_use_id;
+      this.pending.delete(id);
+      const failed = block.is_error === true;
+      const remoteCall = this.remoteCalls.get(id);
+      if (remoteCall) {
+        this.remoteCalls.delete(id);
+        this.remote.push(...remoteOps(remoteCall, resultText(block), failed, id));
+        continue;
+      }
+      const call = this.calls.get(id);
+      this.calls.delete(id);
+      if (failed) continue;
+      if (call?.name === 'CronCreate' && typeof call.input.cron === 'string') {
+        // "Scheduled recurring job <id> (...)" / "Scheduled one-shot task <id> (...)"
+        const match = /Scheduled (recurring job|one-shot task) (\S+) \(/.exec(resultText(block));
+        const createdAt = call.at ?? at ?? 0;
+        const maxAge = Number(structured.maxAgeMs);
+        this.addCron({
+          id: match?.[2] ?? id,
+          cron: call.input.cron,
+          recurring: match ? match[1] === 'recurring job' : true,
+          createdAt,
+          ...(maxAge > 0 ? { expiresAt: createdAt + maxAge } : {}),
+        });
+      } else if (call?.name === 'CronList' && Array.isArray(structured.jobs)) {
+        this.syncCrons(structured.jobs.map(objectOf), at);
+      } else if (call?.name === 'TaskStop' || call?.name === 'KillShell') {
+        if (typeof call.input.task_id === 'string') this.endTask(call.input.task_id);
+      } else {
+        this.addTask(id, call, structured, block, call?.at ?? at);
+      }
+    }
+  }
+
+  private addCron(job: CronJob): void {
+    this.crons.set(job.id, job);
+    this.deletedCrons.delete(job.id);
+  }
+
+  private dropCron(id: string): void {
+    this.crons.delete(id);
+    this.deletedCrons.add(id);
+  }
+
+  /** CronList names every job there is: others were cancelled in Claude's own window, say. */
+  private syncCrons(jobs: Array<Record<string, unknown>>, at: number | null): void {
+    const listed = new Set(jobs.map((job) => job.id));
+    for (const id of [...this.crons.keys()]) if (!listed.has(id)) this.dropCron(id);
+    for (const { id, cron, recurring } of jobs) {
+      if (typeof id !== 'string' || typeof cron !== 'string' || this.crons.has(id)) continue;
+      this.addCron({ id, cron, recurring: recurring === true, createdAt: at ?? 0 });
+    }
+  }
+
+  /** The result of a call that started background work: {"backgroundTaskId":"b6qryfu0o",...} and the like. */
+  private addTask(callId: string, call: Call | undefined, structured: Record<string, unknown>, block: Record<string, unknown>, at: number | null): void {
+    if (at === null) return;
+    const tool = call?.name ?? '';
+    const start = (ids: unknown[], task: Pick<BackgroundTask, 'kind' | 'endsAt'>): void => {
+      const known = ids.filter((id): id is string => typeof id === 'string' && id !== '');
+      if (known.length === 0 || [callId, ...known].some((id) => this.ended.has(id))) return;
+      this.tasks.set(callId, { id: known[0]!, tool, at, ...task, ids: known });
+    };
+    if (tool === 'Monitor') {
+      // {"taskId":"s1","timeoutMs":120000,"persistent":false}; "persistent" ones have no time limit.
+      const timeout = Number(structured.timeoutMs);
+      const endsAt = structured.persistent !== true && timeout > 0 ? { endsAt: at + timeout } : {};
+      start([structured.taskId], { kind: call!.input.ws !== undefined ? 'socket' : 'command', ...endsAt });
+    } else if (structured.backgroundTaskId !== undefined) {
+      start([structured.backgroundTaskId], { kind: 'command' });
+    } else if (structured.status === 'async_launched') {
+      start([structured.taskId ?? structured.agentId], { kind: 'agent' });
+    } else if (tool.startsWith('mcp__')) {
+      // 'MCP tool "x" started server-side task <id>, running in the background as task <id>...'
+      const text = resultText(block);
+      if (/started server-side task \S+(?:\. It was moved|, running in the background)/.test(text)) {
+        start([...text.matchAll(/\btask ([\w-]*\d[\w-]*)/g)].map((m) => m[1]).concat(callId), { kind: 'mcp' });
+      }
+    }
+  }
+
+  private endTask(id: string): void {
+    this.ended.add(id);
+    for (const [callId, task] of this.tasks) if (callId === id || task.ids.includes(id)) this.tasks.delete(callId);
+  }
+
+  info(): TranscriptInfo {
+    return {
+      state: this.state,
+      pendingTools: [...this.pending.values()],
+      scheduledWakeAt: this.scheduledWakeAt,
+      waits: this.waits,
+      crons: [...this.crons.values()],
+      deletedCrons: [...this.deletedCrons],
+      remote: this.remote,
+      lastPromptAt: this.lastPromptAt,
+      endedWithError: this.lastError,
+      limitResetsAt: this.limitResetsAt,
+      tasks: [...this.tasks.values()].map(({ ids: _ids, ...task }) => task),
+    };
+  }
 }
+
+export function analyzeTranscriptLines(lines: readonly string[]): TranscriptInfo {
+  const analyzer = new TranscriptAnalyzer();
+  for (const line of lines) analyzer.addLine(line);
+  return analyzer.info();
+}
+
+/** Works out from the end of a transcript whether the last turn has finished. */
+export const classifyTranscriptLines = (lines: readonly string[]): TranscriptState => analyzeTranscriptLines(lines).state;
 
 async function readTail(file: string, size: number, maxBytes: number): Promise<string[]> {
   const handle = await open(file, 'r');
@@ -284,8 +482,79 @@ export async function readTranscriptState(file: string, size: number): Promise<T
   return (await readTranscriptInfo(file, size)).state;
 }
 
+/** How much of a transcript is read at a time. */
+const READ_CHUNK_BYTES = 4 * 1024 * 1024;
+/** Bytes compared to make sure a transcript was only added to since the last look. */
+const SAME_FILE_BYTES = 256;
+
+interface FollowedFile {
+  analyzer: TranscriptAnalyzer;
+  /** Everything before this has been read. */
+  offset: number;
+  /** The last bytes before `offset`. */
+  before: Buffer;
+  mtimeMs: number;
+  size: number;
+  info: TranscriptInfo;
+}
+
 /**
- * Caches transcript analysis by file size and modification time. Least recently used entries
+ * Follows the transcripts of open sessions: the whole file on the first look, then only what was
+ * added. The end of the file is not enough: right after Claude schedules a wake-up, one model
+ * request can add hundreds of KB. A file that was rewritten is read again from the start.
+ */
+export class TranscriptReader {
+  private readonly files = new Map<string, FollowedFile>();
+
+  constructor(private readonly limit = 200) {}
+
+  /** `mtimeMs` and `size` are the file's own. Calls for one file must not overlap. */
+  async get(file: string, mtimeMs: number, size: number): Promise<TranscriptInfo> {
+    let known = this.files.get(file);
+    this.files.delete(file); // Map order = recency; and a failed read starts over next time
+    if (!known || known.mtimeMs !== mtimeMs || known.size !== size) known = await this.read(file, known, mtimeMs, size);
+    this.files.set(file, known);
+    while (this.files.size > this.limit) this.files.delete(this.files.keys().next().value!);
+    return known.info;
+  }
+
+  private async read(file: string, known: FollowedFile | undefined, mtimeMs: number, size: number): Promise<FollowedFile> {
+    const handle = await open(file, 'r');
+    try {
+      const readAt = async (position: number, length: number): Promise<Buffer> => {
+        const buffer = Buffer.allocUnsafe(length);
+        const { bytesRead } = await handle.read(buffer, 0, length, position);
+        return buffer.subarray(0, bytesRead);
+      };
+      const added = known !== undefined && size >= known.offset && (await readAt(known.offset - known.before.length, known.before.length)).equals(known.before);
+      const analyzer = added ? known!.analyzer : new TranscriptAnalyzer();
+      let offset = added ? known!.offset : 0;
+      let rest: Buffer = Buffer.alloc(0); // the start of a line that goes on in the next chunk
+      for (let position = offset; position < size; ) {
+        const chunk = await readAt(position, Math.min(READ_CHUNK_BYTES, size - position));
+        if (chunk.length === 0) break;
+        position += chunk.length;
+        const data = rest.length > 0 ? Buffer.concat([rest, chunk]) : chunk;
+        let start = 0;
+        for (let end = data.indexOf(10, rest.length); end >= 0; end = data.indexOf(10, start)) {
+          analyzer.addBytes(data, start, end);
+          start = end + 1;
+        }
+        offset += start;
+        rest = data.subarray(start);
+      }
+      // A last line without its line break may still be being written: it is taken once it is whole.
+      if (rest.length > 0 && analyzer.addLine(rest.toString('utf8'))) offset += rest.length;
+      const length = Math.min(SAME_FILE_BYTES, offset);
+      return { analyzer, offset, before: await readAt(offset - length, length), mtimeMs, size, info: analyzer.info() };
+    } finally {
+      await handle.close();
+    }
+  }
+}
+
+/**
+ * Caches the analysis of the end of a transcript (subagents, sessions that are not open) by file size and modification time. Least recently used entries
  * are evicted one at a time, so a session with hundreds of subagents never forces a re-read
  * of everything.
  */

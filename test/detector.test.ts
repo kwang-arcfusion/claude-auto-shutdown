@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -615,4 +615,105 @@ test('Remote Control: a permission prompt sent to the phone is status "waiting",
   assert.equal((await d.detect(settings)).sessions[0]!.verdict, 'waiting');
   state.clock = START + 6 * MIN;
   assert.equal((await d.detect(settings)).aggregate, 'idle');
+});
+
+// ---- background work without a process, and transcripts read from start to end ---------------------
+
+const PIPED_SHELL = 'bash.exe -c "... >> \\"$__CLAUDE_MARK_PATH\\" ..."';
+const entryAt = (ms: number, entry: object): string => JSON.stringify({ timestamp: new Date(ms).toISOString(), ...entry });
+/** A background command as the transcript shows it: the call, and a result that names the task. */
+const backgroundCommand = (id: string, ms: number): string[] => [
+  entryAt(ms, { type: 'assistant', message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: `t-${id}`, name: 'Bash', input: { command: 'x' } }] } }),
+  entryAt(ms, { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `t-${id}`, content: 'x' }] }, toolUseResult: { backgroundTaskId: id } }),
+];
+const turnOver = (ms: number): string => entryAt(ms, { type: 'assistant', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'ok' }] } });
+
+/** One idle session with this transcript, last written `quietMinutes` ago. */
+function idleSession(lines: string[], procs: ProcInfo[], options: { quietMinutes?: number; procStart?: number; status?: string } = {}) {
+  const wroteAt = START - (options.quietMinutes ?? 10) * MIN;
+  const created = options.procStart ?? msToFiletime(START - 100 * HOUR);
+  const dir = claudeDir([{ pid: 11, sessionId: 'a', status: options.status ?? 'idle', version: '2.1.358', procStart: String(created), statusUpdatedAt: wroteAt }], { a: lines });
+  utimesSync(path.join(dir, 'projects', 'C--work-app', 'a.jsonl'), wroteAt / 1000, wroteAt / 1000);
+  return { dir, ...clocked(dir, () => [claudeProc(11, created), ...procs], [11]) };
+}
+const shellOf = (pid: number, cmd: string, more: Partial<ProcInfo> = {}): ProcInfo => ({ ...child(pid, 11, 'bash.exe', cmd, msToFiletime(START - HOUR)), ...more });
+
+test('a background command with no shell to show for it keeps the PC on, for 3 quiet hours at most', async () => {
+  const lines = [...backgroundCommand('b1', START - 30 * MIN), turnOver(START - 10 * MIN)];
+  const { d, state } = idleSession(lines, []);
+  const r = await d.detect(settings);
+  assert.equal(r.aggregate, 'busy');
+  assert.equal(render('en', r.sessions[0]!.reason), 'Claude has a background command running that the process list does not show');
+  assert.equal((await d.detect(settings, { skipProcesses: true })).sessions[0]!.reason.code, 'reason.commandsChecking');
+  state.clock = START + 2.9 * HOUR - 10 * MIN;
+  assert.equal((await d.detect(settings)).aggregate, 'busy');
+  state.clock = START + 3 * HOUR;
+  assert.equal((await d.detect(settings)).aggregate, 'idle');
+});
+
+test('a background command is judged by its shell when there is one; one shell too few still counts', async () => {
+  const server = [shellOf(20, PIPED_SHELL), { ...child(21, 20, 'node.exe', 'node server.js', msToFiletime(START - HOUR)), listening: true }];
+  const one = idleSession([...backgroundCommand('b1', START - HOUR), turnOver(START - 50 * MIN)], server, { quietMinutes: 50 });
+  assert.equal((await one.pollFor(21)).aggregate, 'idle'); // an idle dev server
+  const two = idleSession([...backgroundCommand('b1', START - HOUR), ...backgroundCommand('b2', START - HOUR), turnOver(START - 50 * MIN)], server, { quietMinutes: 50 });
+  assert.equal((await two.pollFor(21)).sessions[0]!.reason.code, 'reason.commandMissing');
+  // A shell of an unknown form counts once CLAUDE_PID names the session.
+  const unknown = idleSession([...backgroundCommand('b1', START - HOUR), turnOver(START - 50 * MIN)], [shellOf(20, 'bash.exe --new-form', { owner: 11 }), child(21, 20, 'node.exe', 'node build.js', msToFiletime(START - HOUR))], { quietMinutes: 50 });
+  const r = await unknown.d.detect(settings);
+  assert.deepEqual([r.sessions[0]!.verdict, r.sessions[0]!.toolProcesses], ['tool', ['bash.exe', 'node.exe']]);
+});
+
+test('commands of an earlier Claude process are over, whatever the transcript says', async () => {
+  const lines = [...backgroundCommand('b1', START - 5 * HOUR), turnOver(START - 5 * HOUR)];
+  const { d } = idleSession(lines, [], { procStart: msToFiletime(START - 2 * HOUR) });
+  assert.equal((await d.detect(settings)).aggregate, 'idle');
+});
+
+test('a /loop counts for 30 days, and wherever it is in the transcript', async () => {
+  const loop = (ageHours: number): string[] => [
+    entryAt(START - ageHours * HOUR, { type: 'assistant', message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'c', name: 'CronCreate', input: { cron: '*/20 * * * *' } }] } }),
+    entryAt(START - ageHours * HOUR, { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c', content: 'Scheduled recurring job ab12 (Every 20 minutes).' }] } }),
+    JSON.stringify({ type: 'api-request-blob', data: 'x'.repeat(5_000_000) }),
+    turnOver(START - 10 * MIN),
+  ];
+  const created = msToFiletime(START - 1000 * HOUR);
+  for (const [age, expected] of [[8 * 24, 'busy'], [29 * 24, 'busy'], [31 * 24, 'idle']] as const) {
+    assert.equal((await idleSession(loop(age), [], { procStart: created }).d.detect(settings)).aggregate, expected, `${age / 24} days old`);
+  }
+});
+
+test('a transcript that cannot be read fails the check instead of counting as finished', async () => {
+  const { d, dir } = idleSession([turnOver(START - 10 * MIN)], []);
+  const { reader } = d as unknown as { reader: { get(): Promise<never> } };
+  reader.get = () => Promise.reject(Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' }));
+  await assert.rejects(d.detect(settings), /EBUSY/);
+  // Gone between finding and reading it: nothing to read, as for a session without a transcript.
+  reader.get = () => Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+  rmSync(path.join(dir, 'projects', 'C--work-app', 'a.jsonl'));
+  assert.equal((await d.detect(settings)).aggregate, 'idle');
+});
+
+test('a /loop run that did not come because the PC slept, or the usage limit was reached, does not end the loop', async () => {
+  const call = entryAt(START - 10 * MIN, { type: 'assistant', message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'c', name: 'CronCreate', input: { cron: '0 * * * *' } }] } });
+  const made = entryAt(START - 10 * MIN, { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c', content: 'Scheduled recurring job ab12 (Every hour).' }] } });
+  const poll = async (s: ReturnType<typeof idleSession>, minutes: number) => {
+    for (let i = 0; i < minutes * 2; i++) {
+      s.state.clock += 30_000;
+      await s.d.detect(settings);
+    }
+    return (await s.d.detect(settings)).sessions[0]!;
+  };
+  // Asleep for 5 hours; the first check comes before Windows tells the app that the PC woke up.
+  const slept = idleSession([call, made, turnOver(START - 10 * MIN)], []);
+  await poll(slept, 5);
+  slept.state.clock += 5 * HOUR;
+  assert.equal((await slept.d.detect(settings)).sessions[0]!.verdict, 'scheduled');
+  assert.equal((await poll(slept, 30)).verdict, 'scheduled');
+  assert.equal((await poll(slept, 80)).verdict, 'idle'); // awake all the time, and no run came
+
+  const resetsAt = START + 4 * HOUR;
+  const limit = entryAt(START - 10 * MIN, { type: 'assistant', isApiErrorMessage: true, error: 'rate_limit', quotaLimits: { resetsAt: resetsAt / 1000 }, message: { stop_reason: 'stop_sequence', content: [{ type: 'text', text: 'limit' }] } });
+  const limited = idleSession([call, made, limit], []);
+  assert.equal((await poll(limited, 4 * 60 + 20)).verdict, 'scheduled');
+  assert.equal((await poll(limited, 100)).verdict, 'stopped');
 });

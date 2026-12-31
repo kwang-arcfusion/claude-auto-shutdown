@@ -21,7 +21,7 @@
  *
  * Times: "2026-04-20T09:00:00[America/Los_Angeles]" (local time in a zone) or RFC 3339.
  */
-import { nextCronTime, parseCron, wallToUtc, zoneOffsetMs } from './cron';
+import { missedRun, nextCronTime, parseCron, wallToUtc, zoneOffsetMs } from './cron';
 
 /** Tool names of Remote Control's MCP server: mcp__claude-code-remote__send_later. */
 const REMOTE_TOOL = /^mcp__claude[-_]code[-_]remote__(\w+)$/;
@@ -204,12 +204,14 @@ export function applyRemoteOp(wakes: Map<string, RemoteWake>, op: RemoteOp): voi
  * the cloud ids of the Remote Control sessions running on this PC; a task that fires into any
  * other session runs elsewhere. `lastPromptAt`: when this session last got a prompt; a one-shot
  * message is delivered as one, so a prompt at or after its time means it has arrived.
+ * `idleSince`: see missedRun; a recurring task that let a run go by since then no longer exists.
  */
 export function remoteSchedule(
   wakes: Iterable<RemoteWake>,
   now: number,
   liveTargets: ReadonlySet<string>,
   lastPromptAt: number | null = null,
+  idleSince: number | null = null,
 ): { nextAt: number; until: number } | null {
   let nextAt: number | null = null;
   let until = 0;
@@ -220,6 +222,7 @@ export function remoteSchedule(
     const grace = wake.kind === 'once' ? REMOTE_ONCE_GRACE_MS : REMOTE_CRON_GRACE_MS;
     const run = wake.kind === 'once' ? wake.at : nextCronTime(wake.cron, now - grace, 8 * 24 * 60 * 60_000, wake.zone);
     if (run === null || now > run + grace || run - now > REMOTE_MAX_AHEAD_MS) continue;
+    if (wake.kind === 'cron' && wake.target === undefined && missedRun(wake.cron, idleSince, now, grace, wake.zone)) continue;
     nextAt = nextAt === null ? run : Math.min(nextAt, run);
     until = Math.max(until, run + grace);
   }

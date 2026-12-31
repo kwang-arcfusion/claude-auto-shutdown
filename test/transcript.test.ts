@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -14,6 +14,7 @@ import {
   timedWaitSeconds,
   TRANSCRIPT_RESCAN_MS,
   TranscriptInfoCache,
+  TranscriptReader,
   TranscriptLocator,
 } from '../src/main/detector/transcript';
 
@@ -275,4 +276,112 @@ test('lastPromptAt skips tool results, interrupts and meta entries', () => {
     user('<command-name>/clear</command-name>', { timestamp: at(3), isMeta: true }),
   ]);
   assert.equal(info.lastPromptAt, Date.parse(at(0)));
+});
+
+// ---- following a transcript -------------------------------------------------------------
+
+test('TranscriptReader reads the whole file once, then only what is added', async () => {
+  const file = path.join(mkdtempSync(path.join(os.tmpdir(), 'cas-reader-')), 's.jsonl');
+  const reader = new TranscriptReader();
+  let clock = 0;
+  const read = () => reader.get(file, ++clock, statSync(file).size);
+  const blob = `{"type":"api-request-blob","data":"${'x'.repeat(700_000)}"}`;
+  const wake = [toolUse('w', 'ScheduleWakeup', 0, { delaySeconds: 1200 }), toolResult('w', 0)];
+  writeFileSync(file, `${[...wake, blob, endTurn(1)].join('\n')}\n`);
+  const first = await read();
+  assert.equal(first.state, 'ended');
+  assert.equal(first.scheduledWakeAt, T0 + 1_200_000); // far behind the last 256 KB
+
+  // Added in pieces: a line still being written waits until it is whole.
+  const call = toolUse('ก', 'Bash', 2, { command: 'echo สวัสดี' });
+  appendFileSync(file, call.slice(0, 40));
+  assert.deepEqual(await read(), first);
+  appendFileSync(file, call.slice(40));
+  assert.deepEqual((await read()).pendingTools.map((p) => p.id), ['ก']);
+  appendFileSync(file, `\n${toolResult('ก', 3)}\n${blob}\n`);
+  const running = await read();
+  assert.deepEqual(running.pendingTools, []);
+  assert.equal(running.state, 'running');
+  assert.equal(running.scheduledWakeAt, first.scheduledWakeAt);
+
+  // Rewritten, longer or shorter: read again from the start.
+  writeFileSync(file, `${[endTurn(5), blob, blob, blob, endTurn(6)].join('\n')}\n`);
+  assert.equal((await read()).scheduledWakeAt, null);
+  writeFileSync(file, `${user('hi')}\n`);
+  assert.equal((await read()).state, 'running');
+});
+
+test('TranscriptReader and one pass over the lines agree on lines longer than a chunk', async () => {
+  const file = path.join(mkdtempSync(path.join(os.tmpdir(), 'cas-reader-')), 's.jsonl');
+  const long = line({ type: 'user', timestamp: at(1), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'a', content: 'ก'.repeat(3_000_000) }] } });
+  const lines = [toolUse('a', 'Read', 0), long, toolUse('b', 'Bash', 2)];
+  writeFileSync(file, lines.join('\n'));
+  assert.deepEqual(await new TranscriptReader().get(file, 1, statSync(file).size), analyzeTranscriptLines(lines));
+});
+
+// ---- background work, as Claude Code 2.1.358 writes it ------------------------------------
+
+const resultOf = (id: string, minute: number, content: string, toolUseResult?: object): string =>
+  line({ type: 'user', timestamp: at(minute), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content }] }, toolUseResult });
+const queued = (content: string): string => line({ type: 'queue-operation', operation: 'enqueue', content });
+const notice = (id: string, body: string): string => queued(`<task-notification>\n<task-id>${id}</task-id>\n${body}\n</task-notification>`);
+const taskIds = (lines: string[]): string[] => analyzeTranscriptLines(lines).tasks.map((t) => `${t.kind}:${t.id}`);
+
+test('background commands, agents and workflows are followed until a notification ends them', () => {
+  const started = [
+    toolUse('c', 'Bash', 0),
+    resultOf('c', 0, 'Command running in background with ID: b6q.', { stdout: '', backgroundTaskId: 'b6q' }),
+    toolUse('w', 'Workflow', 1),
+    resultOf('w', 1, 'Workflow launched in background. Task ID: w2l', { status: 'async_launched', taskId: 'w2l', taskType: 'local_workflow' }),
+    toolUse('a', 'Agent', 2),
+    resultOf('a', 2, 'Async agent launched successfully.', { isAsync: true, status: 'async_launched', agentId: 'a93' }),
+  ];
+  assert.deepEqual(analyzeTranscriptLines(started).tasks[0], { id: 'b6q', kind: 'command', tool: 'Bash', at: T0 });
+  assert.deepEqual(taskIds(started), ['command:b6q', 'agent:w2l', 'agent:a93']);
+  assert.deepEqual(taskIds([...started, notice('b6q', '<status>completed</status>'), notice('w2l', '<status>running</status>')]), ['agent:w2l', 'agent:a93']);
+  assert.deepEqual(taskIds([...started, notice('b6q', '<note>This conversation is a copy. This background work belongs to the original conversation.</note>')]), ['agent:w2l', 'agent:a93']);
+  // Delivered in the middle of a turn, or as a prompt; or stopped by Claude.
+  const text = '<task-notification>\n<task-id>w2l</task-id>\n<status>failed</status>\n</task-notification>';
+  assert.deepEqual(taskIds([...started, line({ type: 'attachment', attachment: { type: 'queued_command', prompt: text } })]), ['command:b6q', 'agent:a93']);
+  assert.deepEqual(taskIds([...started, user(text)]), ['command:b6q', 'agent:a93']);
+  assert.deepEqual(taskIds([...started, toolUse('s', 'TaskStop', 3, { task_id: 'a93' }), resultOf('s', 3, 'ok')]), ['command:b6q', 'agent:w2l']);
+  // Over before the result of its call was written; and output that only quotes such texts.
+  assert.deepEqual(taskIds([toolUse('c', 'Bash', 0), notice('b1', '<status>completed</status>'), resultOf('c', 0, 'x', { backgroundTaskId: 'b1' })]), []);
+  assert.deepEqual(taskIds([toolUse('c', 'Bash', 0), resultOf('c', 0, 'Command running in background with ID: b6q.', { stdout: 'x' })]), []);
+});
+
+test('a Monitor on a WebSocket has no process, and ends when it closes or expires', () => {
+  const monitor = (input: object): string[] => [
+    toolUse('m', 'Monitor', 0, input),
+    resultOf('m', 0, 'Monitor started (task sef, expires in 2m unless the source ends first)', { taskId: 'sef', timeoutMs: 120_000, persistent: false }),
+  ];
+  const socket = monitor({ ws: { url: 'ws://127.0.0.1:1' }, timeout_ms: 120_000 });
+  assert.deepEqual(analyzeTranscriptLines(socket).tasks, [{ id: 'sef', kind: 'socket', tool: 'Monitor', at: T0, endsAt: T0 + 120_000 }]);
+  assert.deepEqual(taskIds(monitor({ command: 'tail -f x' })), ['command:sef']);
+  assert.deepEqual(taskIds([...socket, notice('sef', '<event>hello</event>')]), ['socket:sef']);
+  assert.deepEqual(taskIds([...socket, notice('sef', '<event>[WebSocket closed: 1000]</event>')]), []);
+  assert.deepEqual(taskIds([...socket, notice('sef', '<event>[Monitor expired after 8s with no events delivered.]</event>')]), []);
+});
+
+test('an MCP tool that runs as a background task is followed by its call or either of its ids', () => {
+  const text = 'MCP tool "migrate" started server-side task srv-9f2, running in the background as task m4x81c; you can keep working in the meantime.';
+  const started = [toolUse('m', 'mcp__db__migrate', 0), resultOf('m', 0, text)];
+  assert.deepEqual(taskIds(started), ['mcp:srv-9f2']);
+  assert.deepEqual(taskIds([...started, notice('m4x81c', '<status>completed</status>')]), []);
+  assert.deepEqual(taskIds([...started, notice('other', '<tool-use-id>m</tool-use-id>\n<status>completed</status>')]), []);
+  assert.deepEqual(taskIds([...started, notice('m4x81c', '<summary>Claude Code has stopped checking on a background MCP task. Its outcome is not known.</summary>')]), []);
+  assert.deepEqual(taskIds([...started, notice('m4x81c', '<summary>Claude Code cannot follow a background MCP task on its server. It is still checking.</summary>')]), ['mcp:srv-9f2']);
+  assert.deepEqual(taskIds([toolUse('b', 'Bash', 0), resultOf('b', 0, text)]), []); // only quoted
+});
+
+test('CronCreate says when a job expires; CronList drops jobs that are gone and adds unknown ones', () => {
+  const created = [
+    toolUse('c', 'CronCreate', 0, { cron: '*/20 * * * *' }),
+    resultOf('c', 0, 'Scheduled recurring job aa8 (Every 20 minutes). Next run: Dec 31 12:27pm. Auto-expires after 30 days.', { id: 'aa8', recurring: true, maxAgeMs: 2_592_000_000 }),
+  ];
+  assert.deepEqual(analyzeTranscriptLines(created).crons, [{ id: 'aa8', cron: '*/20 * * * *', recurring: true, createdAt: T0, expiresAt: T0 + 2_592_000_000 }]);
+  const listed = analyzeTranscriptLines([...created, toolUse('l', 'CronList', 5), resultOf('l', 5, '...', { jobs: [{ id: 'b3b', cron: '17 5 1 1 *' }] })]);
+  assert.deepEqual(listed.crons, [{ id: 'b3b', cron: '17 5 1 1 *', recurring: false, createdAt: T0 + 5 * 60_000 }]);
+  assert.deepEqual(listed.deletedCrons, ['aa8']);
+  assert.deepEqual(analyzeTranscriptLines([...created, toolUse('l', 'CronList', 5), resultOf('l', 5, 'No scheduled jobs.', { jobs: [] })]).crons, []);
 });

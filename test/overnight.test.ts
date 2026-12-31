@@ -389,6 +389,44 @@ class Night {
     this.setStatus(pid, 'idle');
   }
 
+  /** A usage limit as Claude Code 2.1.358 writes it, with the reset time as a number. */
+  usageLimit(pid: number, resetsAt: number, rateLimitType = 'five_hour'): void {
+    this.append(pid, {
+      type: 'assistant',
+      isApiErrorMessage: true,
+      error: 'rate_limit',
+      apiError: 'usage_limit_reached',
+      quotaLimits: { status: 'rejected', resetsAt: resetsAt / 1000, rateLimitType },
+      message: { model: '<synthetic>', stop_reason: 'stop_sequence', content: [{ type: 'text', text: "You've hit your limit" }] },
+    });
+    this.setStatus(pid, 'idle');
+  }
+
+  /** One model request, written to the transcript in full: hundreds of KB in a long session. */
+  bigRequest(pid: number, kb = 600): void {
+    this.append(pid, { type: 'api-request-blob', data: 'x'.repeat(kb * 1024) });
+  }
+
+  /** An MCP call its server runs as a background task: the turn can end, and no process here shows it. */
+  mcpTaskStart(pid: number, task: string): void {
+    const id = this.callTool(pid, 'mcp__db__migrate');
+    this.toolResult(pid, id, `MCP tool "migrate" started server-side task srv-9f2, running in the background as task ${task}; the result arrives as a task notification.`);
+  }
+
+  /** A background command that this app cannot find among the processes. */
+  hiddenBackgroundStart(pid: number, task: string): void {
+    const id = this.callTool(pid, 'Bash');
+    this.toolResult(pid, id, `Command running in background with ID: ${task}.`, { stdout: '', backgroundTaskId: task });
+  }
+
+  /** Background work ends: Claude is told, and starts a new turn. */
+  taskEnds(pid: number, task: string): void {
+    const content = `<task-notification>\n<task-id>${task}</task-id>\n<status>completed</status>\n</task-notification>`;
+    this.append(pid, { type: 'queue-operation', operation: 'enqueue', content });
+    this.setStatus(pid, 'busy');
+    this.append(pid, { type: 'user', message: { role: 'user', content } });
+  }
+
   private helperTicks(pid: number): number {
     const helper = this.helperCpu.get(pid);
     if (!helper) return 0;
@@ -460,8 +498,8 @@ class Night {
     return id;
   }
 
-  private toolResult(pid: number, id: string, content = 'ok'): void {
-    this.append(pid, { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content }] } });
+  private toolResult(pid: number, id: string, content = 'ok', toolUseResult?: object): void {
+    this.append(pid, { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content }] }, toolUseResult });
   }
 
   private writeSessionFile(pid: number): void {
@@ -929,8 +967,8 @@ test('an hourly /loop (CronCreate) keeps the machine on between runs until it is
   night.expectShutdownBetween('00:36', '00:38');
 });
 
-test('a usage limit ends the turn with an API error: a busy MCP server does not delay the shutdown', async () => {
-  // Real night, 16 Nov: the limit hit at 04:47 and an MCP server kept the session "Background"
+test('a weekly limit ends the turn for days: a busy MCP server does not delay the shutdown', async () => {
+  // Real night, 16 Nov: a limit hit at 04:47 and an MCP server kept the session "Background"
   // for 20 more minutes before the countdown.
   const night = new Night();
   night
@@ -938,7 +976,7 @@ test('a usage limit ends the turn with an API error: a busy MCP server does not 
     .working(100, '23:00', '00:00')
     .at('00:00', () => {
       night.setHelperCpu(100, 0.4);
-      night.apiError(100, "You've hit your 5-hour limit · resets 6:20am (Asia/Bangkok)");
+      night.apiError(100, "You've hit your weekly limit · resets Nov 19, 6:20am (Asia/Bangkok)");
     });
   await night.run();
   night.expectShutdownBetween('00:30', '00:32');
@@ -1058,4 +1096,86 @@ test('Remote Control: a permission prompt on the phone (status "waiting") counts
   await night.run();
   night.expectNoCountdownBefore('00:15');
   night.expectShutdownBetween('00:35', '00:37');
+});
+
+test('a 5-hour limit: the PC stays on until it resets, Claude continues, and the work is finished', async () => {
+  // Real night, 28 Dec: the limit hit at 22:00, reset at 23:40, and Claude went on by itself at 23:41.
+  const night = new Night();
+  night
+    .at('23:00', () => start(night))
+    .working(100, '23:00', '23:30')
+    .at('23:30', () => night.usageLimit(100, T('03:40')))
+    .at('03:41', () => night.prompt(100)) // "I hit my usage limit ... it has reset now. Please continue"
+    .working(100, '03:41', '04:30')
+    .at('04:30', () => night.reply(100));
+  await night.run();
+  night.expectNoCountdownBefore('04:40');
+  night.expectShutdownBetween('05:00', '05:02');
+});
+
+test('a 5-hour limit that nothing continues after: shutdown soon after the reset', async () => {
+  const night = new Night();
+  night
+    .at('23:00', () => start(night))
+    .at('23:30', () => night.usageLimit(100, T('01:40')));
+  await night.run();
+  night.expectShutdownBetween('02:15', '02:17'); // reset, 5 min of grace, 10 to confirm, 20 of countdown
+});
+
+test('a /loop or wake-up is not lost behind a big model request', async () => {
+  const night = new Night();
+  night
+    .at('23:00', () => start(night))
+    .at('23:05', () => night.cronCreate(100, 'ab12', '0 * * * *'))
+    .at('23:06', () => night.bigRequest(100))
+    .at('23:07', () => night.reply(100));
+  // The hourly run works for 5 minutes each time, until 04:00.
+  for (const run of ['00:00', '01:00', '02:00', '03:00']) {
+    night.at(run, () => night.prompt(100)).at(run.replace(':00', ':04'), () => night.bigRequest(100)).at(run.replace(':00', ':05'), () => night.reply(100));
+  }
+  night.at('04:00', () => night.prompt(100)).at('04:05', () => night.cronDelete(100, 'ab12'));
+  await night.run();
+  night.expectNoCountdownBefore('04:14');
+  night.expectShutdownBetween('04:35', '04:37');
+});
+
+test('a /loop stopped in Claude\'s own window: given up once a run does not come', async () => {
+  const night = new Night();
+  night
+    .at('23:00', () => start(night))
+    .at('23:05', () => night.cronCreate(100, 'ab12', '0 * * * *'))
+    .at('00:00', () => night.prompt(100))
+    .at('00:05', () => night.reply(100)); // then stopped with Esc: nothing in the transcript says so
+  await night.run();
+  night.expectShutdownBetween('02:05', '02:07'); // the 01:00 run, 35 min of grace, 10 + 20
+});
+
+test('an MCP tool the server runs as a background task is waited for, though no process shows it', async () => {
+  const night = new Night({}, '2.1.358');
+  night
+    .at('23:00', () => start(night))
+    .at('23:10', () => {
+      night.mcpTaskStart(100, 'm4x81c');
+      night.reply(100);
+    })
+    .at('01:20', () => night.taskEnds(100, 'm4x81c'))
+    .at('01:25', () => night.reply(100));
+  await night.run();
+  night.expectNoCountdownBefore('01:35');
+  night.expectShutdownBetween('01:55', '01:57');
+});
+
+test('a background command this app cannot find (Claude Code changed its shells) still keeps the PC on', async () => {
+  const night = new Night({}, '2.1.400');
+  night
+    .at('23:00', () => start(night))
+    .at('23:10', () => {
+      night.hiddenBackgroundStart(100, 'b77k');
+      night.reply(100);
+    })
+    .at('01:50', () => night.taskEnds(100, 'b77k'))
+    .at('01:55', () => night.reply(100));
+  await night.run();
+  night.expectNoCountdownBefore('02:05');
+  night.expectShutdownBetween('02:25', '02:27');
 });

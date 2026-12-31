@@ -296,3 +296,83 @@ test('the real snapshot sees which processes listen on a port', { skip: process.
     server.close();
   }
 });
+
+test('a shell of an unknown form is known by CLAUDE_PID; MCP servers do not have it', () => {
+  const root = P(100, 1, 'claude.exe');
+  // As the form already in Claude Code 2.1.358 but not in use yet.
+  const newShell = 'powershell.exe -NoProfile -Command "try { $__claudeCode = @{ Path = $env:CLAUDE_CODE_SHELL_HANDOVER_PATH } } catch {}; npm test"';
+  const procs = [
+    root,
+    P(101, 100, 'mcp-server-windows-x64.exe', MCP_SERVER),
+    { ...P(102, 100, 'powershell.exe', newShell), owner: 100 },
+    { ...P(103, 102, 'node.exe', 'node build.js'), owner: 100 },
+    { ...P(104, 100, 'node.exe', 'node other-session.js'), owner: 999 }, // inherited from the session that started Claude
+  ];
+  const { commands, helpers } = classifyDescendants(indexProcesses(procs), root);
+  assert.deepEqual(commands.map((c) => c.procs.map((p) => p.pid)), [[102, 103]]);
+  assert.deepEqual(helpers.map((p) => p.pid).sort(), [101, 104]);
+  // The wrapper's own words ("npm test") say nothing about a server that runs under it.
+  const [shell] = commands;
+  assert.equal(endsByItself({ root: shell!.root, procs: [shell!.root, { ...P(105, 102, 'node.exe', 'node server.js'), owner: 100, listening: true }] }), false);
+});
+
+test('Docker Desktop is never work, detached or not; a docker client is', () => {
+  const root = P(100, 1, 'claude.exe');
+  const procs = [
+    root,
+    { ...P(101, 100, 'com.docker.backend.exe', '"C:\\Program Files\\Docker\\Docker\\resources\\com.docker.backend.exe" run'), detached: true, linked: true },
+    P(102, 101, 'com.docker.build.exe'),
+    P(103, 101, 'wsl.exe'),
+    P(110, 100, 'bash.exe', PIPED_BASH_TOOL),
+    P(111, 110, 'Docker Desktop.exe'),
+    P(112, 110, 'docker.exe', 'docker run --rm app npm test'),
+  ];
+  const { commands, helpers } = classifyDescendants(indexProcesses(procs), root);
+  assert.deepEqual(commands.map((c) => c.procs.map((p) => p.pid).sort()), [[110, 112]]);
+  assert.deepEqual(helpers, []);
+});
+
+test('endsByItself: watch modes, test windows and report servers go on like a server', () => {
+  const ends = (cmd: string, more: Partial<ProcInfo> = {}): boolean => {
+    const shell = P(1, 0, 'bash.exe', PIPED_BASH_TOOL);
+    return endsByItself({ root: shell, procs: [shell, { ...P(2, 1, 'node.exe', cmd), ...more }] });
+  };
+  for (const cmd of [
+    'node node_modules/vitest/vitest.mjs --watch',
+    'node node_modules/vitest/vitest.mjs watch',
+    'node jest.js --watchAll',
+    'node --test --watch',
+    'node tsc --watch',
+    'node npm-cli.js run test:watch',
+    'node node_modules/playwright/cli.js test --ui',
+    'node node_modules/playwright/cli.js show-report',
+    'node node_modules/cypress/bin/cypress open',
+  ]) assert.equal(ends(cmd), false, cmd);
+  assert.equal(ends('node vite.js --mode test', { listening: true }), false);
+  for (const cmd of [
+    'node jest.js --watchAll=false',
+    'node mocha.js --ui bdd',
+    'node --test test/file-watch/watch.spec.ts',
+    'node playwright/cli.js test --mode test',
+    '"C:\\Program Files\\GitHub CLI\\gh.exe" run watch 123',
+    'gh pr checks 12 --watch',
+  ]) assert.equal(ends(cmd), true, cmd);
+  const limited = P(3, 1, 'timeout.exe', 'timeout 900 npx vitest --watch');
+  assert.equal(endsByItself({ root: limited, procs: [limited, P(4, 3, 'node.exe', 'node vitest.mjs --watch')] }), true);
+});
+
+test('the real snapshot tells commands from other programs under a session by CLAUDE_PID', { skip: process.platform !== 'win32' }, async () => {
+  const wait = ['-n', '30', '127.0.0.1'];
+  const command = spawn('ping.exe', wait, { env: { ...process.env, CLAUDE_PID: String(process.pid) }, stdio: 'ignore', windowsHide: true });
+  const other = spawn('ping.exe', wait, { env: { ...process.env, CLAUDE_PID: '4' }, stdio: 'ignore', windowsHide: true });
+  try {
+    const { procs } = await new PowerShellSnapshotter(scriptDir()).take([process.pid]);
+    assert.equal(procs.find((p) => p.pid === command.pid)?.owner, process.pid);
+    assert.equal(procs.find((p) => p.pid === other.pid)?.owner, undefined);
+    const { commands } = classifyDescendants(indexProcesses(procs), procs.find((p) => p.pid === process.pid)!);
+    assert.deepEqual(commands.map((c) => c.root.pid), [command.pid]);
+  } finally {
+    command.kill();
+    other.kill();
+  }
+});

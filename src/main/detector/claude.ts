@@ -7,6 +7,7 @@ import { ActivitySampler, procKey, type ProcActivity, type ProcInfo, type Proces
 import {
   evaluateSession,
   KNOWN_STATUSES,
+  LIMIT_GRACE_MS,
   maxOf,
   parseSessionFile,
   type CommandFacts,
@@ -15,9 +16,19 @@ import {
   type SessionActivity,
   type SessionFile,
 } from './session';
-import { nextCronTime } from './cron';
+import { missedRun, nextCronTime } from './cron';
 import { applyRemoteOp, normalizeSessionId, remoteSchedule, remoteWatching, type RemoteWake } from './remote';
-import { emptyTranscriptInfo, latestMtimeUnder, TranscriptInfoCache, TranscriptLocator, type CronJob, type TimedWait, type TranscriptInfo } from './transcript';
+import {
+  emptyTranscriptInfo,
+  latestMtimeUnder,
+  TranscriptInfoCache,
+  TranscriptLocator,
+  TranscriptReader,
+  type BackgroundTask,
+  type CronJob,
+  type TimedWait,
+  type TranscriptInfo,
+} from './transcript';
 import { classifyDescendants, endsByItself, filetimeToMs, indexProcesses, sessionIdentity, sleepEndsAt } from './tree';
 
 /** Tool processes count as active at or above this CPU use (% of one core)... */
@@ -28,8 +39,10 @@ const TOOL_ACTIVE_IO_BYTES_PER_SEC = 1024;
 const SLEEP_GRACE_MS = 60_000;
 /** Subagent transcripts not written for this long are not read. */
 const SUBAGENT_LOOKBACK_MS = 6 * 60 * 60_000;
-/** Recurring CronCreate jobs expire this long after they were created (Claude Code 2.1.325: 7 days). */
-const CRON_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
+/** Recurring CronCreate jobs expire this long after they were created, unless their result says otherwise. */
+const CRON_MAX_AGE_MS = 30 * 24 * 60 * 60_000;
+/** After a longer gap between checks (the PC slept, or watching was off) nobody saw what the sessions did. */
+const WATCH_GAP_MS = 5 * 60_000;
 /** A recurring job can fire up to 30 minutes late (Claude Code's jitter); plus 5 minutes of slack. */
 const CRON_RECURRING_GRACE_MS = 35 * 60_000;
 /** A one-shot job can fire 90 seconds late; plus slack. */
@@ -97,6 +110,8 @@ interface SideFolder {
   runningSubagentAt: number | null;
   /** One of those is waiting for a tool's result. */
   toolPending: boolean;
+  /** Subagents stopped by a usage limit: when each limit resets, unless that is long past. */
+  limitResets: number[];
 }
 
 interface ToolWatch {
@@ -143,6 +158,8 @@ function formatProblem(sessions: readonly SessionInfo[]): Message | null {
 interface Remembered {
   waits: Map<string, TimedWait>;
   crons: Map<string, CronJob>;
+  /** Recurring jobs that let a run go by: stopped in Claude's own window. */
+  goneCrons: Set<string>;
   /** Remote Control scheduled tasks and subscriptions, by trigger id or PR. */
   remote: Map<string, RemoteWake>;
 }
@@ -176,10 +193,16 @@ async function isDirectory(dir: string): Promise<boolean> {
 export class ClaudeDetector implements Detector {
   private readonly sampler = new ActivitySampler();
   private readonly locator = new TranscriptLocator();
+  /** Transcripts of open sessions. */
+  private readonly reader = new TranscriptReader();
+  /** Ends of other transcripts: subagents, and sessions without a status file. */
   private readonly transcripts = new TranscriptInfoCache();
   private readonly toolWatch = new Map<string, ToolWatch>();
   private readonly remembered = new Map<string, Remembered>();
   private readonly tempDirs = new Map<string, { dirs: string[]; checkedAt: number }>();
+  /** Since when this app has looked without a gap: a run that did not come before then proves nothing. */
+  private watchingSince = 0;
+  private lastLookAt = Number.NEGATIVE_INFINITY;
   private readonly tempRoot: string;
   private readonly now: () => number;
   private readonly pidAlive: (pid: number) => boolean;
@@ -194,6 +217,8 @@ export class ClaudeDetector implements Detector {
 
   async detect(settings: Settings, detectOptions: DetectOptions = {}): Promise<DetectionResult> {
     const startedAt = this.now();
+    if (startedAt - this.lastLookAt > WATCH_GAP_MS) this.watchingSince = startedAt;
+    this.lastLookAt = startedAt;
     const claudeDir = this.options.claudeDir();
     const finish = (aggregate: Aggregate, sessions: SessionInfo[], error: Message | null, usedProcessSnapshot: boolean) => ({
       at: startedAt,
@@ -307,7 +332,20 @@ export class ClaudeDetector implements Detector {
         // Claude says a shell is running but none has a known marker: watch everything under it.
         shellActiveAt = await activeAt(`${key}:shell`, helpers);
       }
-      const processes: ProcessFacts = { tools, commands, helpers, helperCpuPercent, newestChildAt: newestCreatedAt, helpersActiveNow, shellActiveAt };
+      // Each background command has its own shell. Fewer shells than commands: this app missed one.
+      const background = (activity[i]!.tasks ?? []).filter((t) => t.kind === 'command');
+      const missing = background.length > tree.commands.filter((c) => !c.root.detached).length;
+      const missingCommandsSince = missing ? maxOf(...background.map((t) => t.at), await this.outputActivityAt(file.sessionId, checkedAt)) : null;
+      const processes: ProcessFacts = {
+        tools,
+        commands,
+        helpers,
+        helperCpuPercent,
+        newestChildAt: newestCreatedAt,
+        helpersActiveNow,
+        shellActiveAt,
+        missingCommandsSince,
+      };
       const evaluation = evaluateSession({ file, ...activity[i]!, processes, now: checkedAt, settings });
       sessions.push(toInfo(file, activity[i]!, evaluation, processes));
     }
@@ -350,16 +388,21 @@ export class ClaudeDetector implements Detector {
     let info: TranscriptInfo = emptyTranscriptInfo();
     if (transcript) {
       try {
-        info = await this.transcripts.get(transcript.file, transcript.mtimeMs, transcript.size);
-      } catch {
-        // removed since it was found
+        info = await this.reader.get(transcript.file, transcript.mtimeMs, transcript.size);
+      } catch (error) {
+        // Removed since it was found, or else unreadable: then the whole check fails, since a session
+        // is never called finished without its transcript.
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
     }
     const lastActivityAt = maxOf(transcript?.mtimeMs, file.statusUpdatedAt, file.updatedAt, activeSince);
     const memory = this.remember(file.sessionId, info, now);
+    // Scheduled runs start only while the session is idle and has usage left: only then can one be missed.
+    const ready = file.waitingFor === undefined && (file.status === 'idle' || file.status === 'shell');
+    const idleSince = ready ? maxOf(lastActivityAt, this.watchingSince, info.limitResetsAt) : null;
     const schedule = earliest(
-      this.cronSchedule(memory.crons.values(), now),
-      remoteSchedule(memory.remote.values(), now, liveTargets, info.lastPromptAt),
+      this.cronSchedule(memory, now, idleSince),
+      remoteSchedule(memory.remote.values(), now, liveTargets, info.lastPromptAt, idleSince),
     );
 
     // The session folder (subagent transcripts, which can number in the hundreds) only matters
@@ -369,13 +412,14 @@ export class ClaudeDetector implements Detector {
     const quietMs = lastActivityAt === null ? Number.POSITIVE_INFINITY : now - lastActivityAt;
     const needFolder = file.status !== 'busy' || file.waitingFor !== undefined || (stalledMs > 0 && quietMs >= stalledMs);
     // Side folders (subagents, workflows) can sit next to any copy.
-    const folder: SideFolder = { latest: null, runningSubagentAt: null, toolPending: false };
+    const folder: SideFolder = { latest: null, runningSubagentAt: null, toolPending: false, limitResets: [] };
     if (needFolder) {
       for (const copy of copies) {
         const found = await this.scanSessionFolder(path.join(path.dirname(copy.file), file.sessionId), now, stalledMs, settings.quietCommandMinutes * 60_000);
         folder.latest = maxOf(folder.latest, found.latest);
         folder.runningSubagentAt = maxOf(folder.runningSubagentAt, found.runningSubagentAt);
         folder.toolPending ||= found.toolPending;
+        folder.limitResets.push(...found.limitResets);
       }
       // A busy session gone quiet: its work may be written elsewhere in the project folder.
       if (file.status === 'busy' && stalledMs > 0 && quietMs >= stalledMs && (folder.latest === null || now - folder.latest >= stalledMs)) {
@@ -394,8 +438,21 @@ export class ClaudeDetector implements Detector {
       cronUntil: schedule?.until ?? null,
       waits: [...memory.waits.values()],
       stoppedByError: info.endedWithError,
+      limitResetsAt: info.limitResetsAt,
+      agentLimitResets: folder.limitResets,
+      tasks: this.liveTasks(file, info.tasks, now),
       watching: remoteWatching(memory.remote.values()),
     };
+  }
+
+  /** Background work that can still be going on: shells and Monitors end with the Claude process that ran them. */
+  private liveTasks(file: SessionFile, tasks: readonly BackgroundTask[], now: number): BackgroundTask[] {
+    const procStart = Number(file.procStart);
+    const processStartedAt = procStart > 0 ? filetimeToMs(procStart) : Number.NEGATIVE_INFINITY;
+    return tasks.filter((t) => {
+      if (t.endsAt !== undefined && now >= t.endsAt + CLOCK_SLACK_MS + 60_000) return false;
+      return t.kind === 'agent' || t.kind === 'mcp' || t.at >= processStartedAt - CLOCK_SLACK_MS;
+    });
   }
 
   /**
@@ -431,13 +488,13 @@ export class ClaudeDetector implements Detector {
   }
 
   /**
-   * Keeps what a session scheduled (timed waits, CronCreate jobs) after it scrolls out of the
-   * part of the transcript that is read: a long session can write megabytes after the call.
+   * Keeps what a session scheduled (timed waits, CronCreate jobs) when it goes on in another copy
+   * of its transcript, which may not hold the call.
    */
   private remember(sessionId: string, info: TranscriptInfo, now: number): Remembered {
     let memory = this.remembered.get(sessionId);
     if (!memory) {
-      memory = { waits: new Map(), crons: new Map(), remote: new Map() };
+      memory = { waits: new Map(), crons: new Map(), goneCrons: new Set(), remote: new Map() };
       this.remembered.set(sessionId, memory);
       if (this.remembered.size > 500) this.remembered.delete(this.remembered.keys().next().value!);
     }
@@ -445,22 +502,24 @@ export class ClaudeDetector implements Detector {
     for (const [key, wait] of memory.waits) if (wait.endsAt < now - 60 * 60_000) memory.waits.delete(key);
     for (const job of info.crons) memory.crons.set(job.id, job);
     for (const id of info.deletedCrons) memory.crons.delete(id);
-    // In transcript order: the part read always runs to the end of the file, so the same ops
-    // come again in the same order and applying them twice changes nothing.
+    // In transcript order, from the start: the same ops come again in the same order, and applying
+    // them twice changes nothing.
     for (const op of info.remote) applyRemoteOp(memory.remote, op);
     return memory;
   }
 
   /**
    * The next CronCreate run that should keep the PC on, and until when (runs can start late).
-   * Recurring jobs expire after 7 days; a run more than 6 hours ahead does not count.
+   * Recurring jobs expire after 30 days; a run more than 6 hours ahead does not count.
    */
-  private cronSchedule(jobs: Iterable<CronJob>, now: number): { nextAt: number; until: number } | null {
+  private cronSchedule(memory: Remembered, now: number, idleSince: number | null): { nextAt: number; until: number } | null {
     let nextAt: number | null = null;
     let until = 0;
-    for (const job of jobs) {
-      if (job.recurring && now > job.createdAt + CRON_MAX_AGE_MS) continue;
+    for (const job of memory.crons.values()) {
+      if (job.recurring && now > (job.expiresAt ?? job.createdAt + CRON_MAX_AGE_MS)) continue;
       const grace = job.recurring ? CRON_RECURRING_GRACE_MS : CRON_ONE_SHOT_GRACE_MS;
+      if (job.recurring && missedRun(job.cron, idleSince, now, grace)) memory.goneCrons.add(job.id);
+      if (memory.goneCrons.has(job.id)) continue;
       // A recurring job: the next run, counting one that may still start late. A one-shot job:
       // its only run, after which it deletes itself.
       const run = nextCronTime(job.cron, job.recurring ? now - grace : job.createdAt);
@@ -509,15 +568,16 @@ export class ClaudeDetector implements Detector {
     const within = (ms: number): number => (ms > 0 ? Math.min(ms, SUBAGENT_LOOKBACK_MS) : SUBAGENT_LOOKBACK_MS);
     const window = within(stalledMs);
     const pendingWindow = within(quietCommandMs); // one waiting for a tool's result can be quiet for longer
-    const recent = subagents.filter((s) => now - s.mtimeMs < Math.max(window, pendingWindow)).sort((a, b) => b.mtimeMs - a.mtimeMs);
-    let runningSubagentAt: number | null = null;
+    const recent = subagents.filter((s) => now - s.mtimeMs < SUBAGENT_LOOKBACK_MS); // a usage limit can take 5 hours to reset
+    const folder: SideFolder = { latest, runningSubagentAt: null, toolPending: false, limitResets: [] };
     for (const s of recent) {
       const info = await this.transcripts.get(s.file, s.mtimeMs, s.size);
+      if (info.limitResetsAt !== null && now < info.limitResetsAt + LIMIT_GRACE_MS) folder.limitResets.push(info.limitResetsAt);
       if (info.state !== 'running') continue;
-      if (now - s.mtimeMs < window) runningSubagentAt = maxOf(runningSubagentAt, s.mtimeMs);
-      if (info.pendingTools.length > 0 && now - s.mtimeMs < pendingWindow) return { latest, runningSubagentAt, toolPending: true };
+      if (now - s.mtimeMs < window) folder.runningSubagentAt = maxOf(folder.runningSubagentAt, s.mtimeMs);
+      if (info.pendingTools.length > 0 && now - s.mtimeMs < pendingWindow) folder.toolPending = true;
     }
-    return { latest, runningSubagentAt, toolPending: false };
+    return folder;
   }
 
   /**

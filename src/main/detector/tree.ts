@@ -9,13 +9,24 @@ import type { ProcInfo } from './processes';
  *                    bash.exe -c "(( BASH_VERSINFO... )) && ... \"$__CLAUDE_MARK_PATH\" ... eval ..."
  *   PowerShell tool: cmd.exe /d /s /c "... powershell.exe ... $env:CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT ..."
  * MCP servers are also children of the session process but carry neither marker.
+ * Should an update change these forms again, CLAUDE_PID still names the shell: see startsCommand.
  */
 export const TOOL_SIGNATURES: readonly RegExp[] = [/shell-snapshots[\\/]/i, /__CLAUDE_MARK_PATH/, /CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT/i];
 
-/** Console hosts attached to console programs; never real work. */
-const IGNORED_NAMES = new Set(['conhost.exe']);
+/**
+ * Never Claude's work, nor is anything under them: console hosts, and Docker Desktop, whose engine
+ * runs on after Claude opened it and uses CPU while idle. A container Claude waits for has a `docker`
+ * client, which counts like any program.
+ */
+const IGNORED_NAMES = /^(?:conhost|docker desktop|com\.docker\.[\w.-]+|dockerd|vpnkit[\w-]*)\.exe$/i;
 
 export const isToolProcess = (p: ProcInfo): boolean => TOOL_SIGNATURES.some((re) => re.test(p.cmd));
+
+/**
+ * Whether `p`, found under the session, is a command Claude started. Claude Code (checked on 2.1.358)
+ * gives CLAUDE_PID to its shells and hooks, but not to MCP servers or its own helper processes.
+ */
+const startsCommand = (p: ProcInfo, session: ProcInfo): boolean => isToolProcess(p) || p.detached === true || p.owner === session.pid;
 
 export interface ProcessIndex {
   byPid: Map<number, ProcInfo>;
@@ -70,9 +81,9 @@ export function classifyDescendants(index: ProcessIndex, root: ProcInfo): Descen
         const createdMs = filetimeToMs(child.created);
         if (newestCreatedAt === null || createdMs > newestCreatedAt) newestCreatedAt = createdMs;
       }
-      if (IGNORED_NAMES.has(child.name.toLowerCase())) continue;
+      if (IGNORED_NAMES.test(child.name)) continue;
       let command = parentCommand;
-      if (!command && (isToolProcess(child) || child.detached)) {
+      if (!command && startsCommand(child, root)) {
         command = { root: child, procs: [] };
         commands.push(command);
       }
@@ -86,9 +97,29 @@ export function classifyDescendants(index: ProcessIndex, root: ProcInfo): Descen
 /** A test, build check or the like by name: `--test`, `test:e2e`, `smoke-teach.cjs`, `app.spec.ts`, `pytest`. */
 const TEST_NAME = /^(?:--)?(?:tests?|specs?|e2e|smoke|bench|benchmark|jest|vitest|mocha|pytest|playwright|cypress)(?:[.:_-]|$)|[._-](?:tests?|specs?|e2e|smoke)(?:[.:_-]|$)/i;
 
-function looksLikeTest(p: ProcInfo): boolean {
-  if (isToolProcess(p)) return false; // the shell's own line holds Claude Code's wrapper
-  return (p.cmd.match(/"[^"]*"|\S+/g) ?? []).some((token) => TEST_NAME.test(token.replace(/"/g, '').split(/[\\/]/).pop()!));
+const baseName = (token: string): string => token.split(/[\\/]/).pop()!;
+const tokensOf = (p: ProcInfo): string[] => (p.cmd.match(/"[^"]*"|\S+/g) ?? []).map((token) => token.replace(/"/g, ''));
+/** Options whose value can be "test" without a test running: `vite --mode test`. */
+const NAMES_A_MODE = /^--(?:mode|env|environment|node-env)$/i;
+
+const looksLikeTest = (p: ProcInfo): boolean =>
+  tokensOf(p).some((token, i, all) => TEST_NAME.test(baseName(token)) && !NAMES_A_MODE.test(all[i - 1] ?? ''));
+
+/**
+ * Watch mode, a test window or a report server: it goes on until someone stops it, like a server.
+ * `gh run watch` and `gh pr checks --watch` do end.
+ */
+function runsUntilStopped(p: ProcInfo): boolean {
+  const tokens = tokensOf(p);
+  if (/^gh(?:\.exe)?$/i.test(baseName(tokens[0] ?? ''))) return false;
+  return tokens.some((token, i) => {
+    if (/^--watch(?:-?all|-path)?(?:=(?!false|0)|$)/i.test(token)) return true;
+    if (/^[^-\\/][^\\/]*[:-]watch$/i.test(token) || token === 'show-report') return true; // npm run test:watch
+    const before = baseName(tokens[i - 1] ?? '');
+    if (token === 'watch') return /^(?:run|vitest(?:\.\w+)?|cargo(?:\.exe)?|yarn(?:\.\w+)?|pnpm(?:\.\w+)?|bun(?:\.exe)?)$/i.test(before);
+    if (token === 'open') return /^cypress/i.test(before);
+    return token === '--ui' && /playwright|vitest/i.test(p.cmd);
+  });
 }
 
 /** Coreutils `timeout 900 cmd` (Git Bash), not cmd's `timeout /t 60`. */
@@ -96,12 +127,18 @@ const isTimeLimit = (p: ProcInfo): boolean => p.name.toLowerCase() === 'timeout.
 
 /**
  * Whether a command finishes by itself, so that it is worth waiting for while it is quiet. A server
- * (`npm run dev`) never does, and neither do the daemons that tools detach (build servers and such).
+ * (`npm run dev`) never does, and neither do watch modes or the daemons that tools detach (build
+ * servers and such).
  * Tests often open ports of their own: a time limit or a test's name says they do end.
  */
 export function endsByItself(command: Command): boolean {
   const { root, procs } = command;
-  if (procs.some((p) => isTimeLimit(p) || looksLikeTest(p))) return true;
+  // A shell's own line holds Claude Code's wrapper (Git Bash forks repeat it), not a program.
+  const isShell = (p: ProcInfo): boolean => isToolProcess(p) || (root.owner !== undefined && !root.detached && p.cmd === root.cmd);
+  const programs = procs.filter((p) => !isShell(p));
+  if (programs.some(isTimeLimit)) return true;
+  if (programs.some(runsUntilStopped)) return false;
+  if (programs.some(looksLikeTest)) return true;
   if (root.detached || procs.some((p) => p.listening)) return false;
   // Bash with no program under it has nothing to wait for (it may be a shell kept ready).
   return procs.some((p) => p.name.toLowerCase() !== 'bash.exe');

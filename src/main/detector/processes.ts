@@ -19,6 +19,8 @@ export interface ProcInfo {
   listening?: boolean;
   /** Started by one of the session's commands but no longer under it (`nohup … &`, `Start-Process`). */
   detached?: boolean;
+  /** The session it was started for: CLAUDE_PID in its environment. Only set for a session asked about. */
+  owner?: number;
 }
 
 export interface ProcessSnapshot {
@@ -47,7 +49,8 @@ export interface SnapshotSource {
  *
  * Work that a command detached (`nohup … &`, `Start-Process`) is under no session at all. Claude Code
  * gives every command it starts the variable CLAUDE_PID, and children inherit it, so that names the
- * session such a process belongs to. Only this one variable is looked up, inside the script. Apps
+ * session such a process belongs to. It also tells Claude's commands from its MCP servers inside a
+ * session, whatever their command lines look like. Only this one variable is looked up, inside the script. Apps
  * with a window (GUI programs, such as a browser Claude opened) are left out: they are not work,
  * and neither is this app itself (Self) if Claude happened to start it.
  */
@@ -227,6 +230,9 @@ $rows = foreach ($p in $all) {
   $created = '0'
   if ($p.CreationDate) { $created = $p.CreationDate.ToFileTimeUtc().ToString() }
   $linked = $links.ContainsKey($id)
+  $owner = 0
+  if (-not $rootIds.ContainsKey($id)) { $owner = [SessionOwner]::Of($id) }
+  if (-not $rootIds.ContainsKey($owner)) { $owner = 0 }
   $parent = [int]$p.ParentProcessId
   if ($linked) { $parent = $links[$id] }
   [pscustomobject]@{
@@ -235,6 +241,7 @@ $rows = foreach ($p in $all) {
     l = $linked
     s = $listening.ContainsKey($id)
     d = $detached.ContainsKey($id)
+    o = $owner
     n = [string]$p.Name
     c = $created
     t = ([uint64]$p.KernelModeTime + [uint64]$p.UserModeTime).ToString()
@@ -263,6 +270,7 @@ export function parseSnapshotJson(json: string): ProcInfo[] {
       ...(row.l === true ? { linked: true } : {}),
       ...(row.s === true ? { listening: true } : {}),
       ...(row.d === true ? { detached: true } : {}),
+      ...(Number(row.o) > 0 ? { owner: Number(row.o) } : {}),
     });
   }
   return procs;

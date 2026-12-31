@@ -186,3 +186,13 @@ export function nextCronTime(expr: string, from: number, horizonMs = 8 * 24 * 60
   const wall = firstMatch(fields, from + offset, from + offset + horizonMs, UTC);
   return wall === null ? null : wallToUtc(wall, zone);
 }
+
+/**
+ * Whether a recurring job is gone: a run fell due after `idleSince` and is more than `grace` late, though
+ * every run writes to the transcript. A loop stopped in Claude's own window (Esc, /tasks) leaves nothing
+ * else to go by. `idleSince`: since when the session has sat ready for a run, or null when it has not.
+ */
+export function missedRun(expr: string, idleSince: number | null, now: number, grace: number, zone?: string): boolean {
+  const due = idleSince === null ? null : nextCronTime(expr, idleSince + 1, undefined, zone);
+  return due !== null && now > due + grace;
+}

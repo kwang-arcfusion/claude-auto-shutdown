@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { nextCronTime, parseCron } from '../src/main/detector/cron';
+import { missedRun, nextCronTime, parseCron } from '../src/main/detector/cron';
 
 /** Local time, like Claude Code's cron jobs. 2026-11-15 is a Sunday. */
 const at = (y: number, mo: number, d: number, h: number, mi: number): number => new Date(y, mo - 1, d, h, mi, 0, 0).getTime();
@@ -33,4 +33,16 @@ test('unreadable or impossible expressions give null', () => {
   assert.equal(nextCronTime('*/0 * * * *', from), null);
   assert.equal(nextCronTime('0 9 * * MON', from), null); // names are not supported
   assert.equal(nextCronTime('0 0 31 2 *', from), null); // February 31st never comes
+});
+
+test('missedRun: a job is gone once a run is overdue by more than the grace time', () => {
+  const grace = 35 * 60_000;
+  const idleSince = at(2026, 11, 15, 23, 5) + 20_000;
+  assert.equal(missedRun('0 * * * *', idleSince, at(2026, 11, 16, 0, 35), grace), false);
+  assert.equal(missedRun('0 * * * *', idleSince, at(2026, 11, 16, 0, 35) + 1, grace), true);
+  // The run that has just happened is what made the session active: the next one counts.
+  assert.equal(missedRun('0 * * * *', at(2026, 11, 16, 0, 0), at(2026, 11, 16, 1, 30), grace), false);
+  assert.equal(missedRun('0 * * * *', null, at(2026, 11, 20, 0, 0), grace), false); // not idle: nothing could start
+  assert.equal(missedRun('0 9 * * MON', idleSince, at(2026, 11, 30, 0, 0), grace), false); // unreadable
+  assert.equal(missedRun('0 17 * * *', Date.UTC(2026, 10, 15, 16), Date.UTC(2026, 10, 15, 17, 36), grace, 'UTC'), true);
 });
