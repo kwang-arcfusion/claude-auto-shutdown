@@ -54,6 +54,10 @@ const EN = {
   'log.idleProcesses': 'Still open under Claude, but not counted as work: {names}',
   'log.idleNoProcesses': 'Nothing is running under Claude',
   'log.noSessions': 'No open Claude session found; confirming',
+  'log.sessionFinished': 'Chat “{name}” finished at {at|time}',
+  'log.sessionGivenUp': 'Chat “{name}” is over: {reason|text}',
+  'log.sessionResumed': 'Chat “{name}” is working again',
+  'log.sessionClosed': 'Chat “{name}” was closed',
   'log.busyAgain': 'Claude is working again; confirmation restarted',
   'log.unknownReset': 'Status unknown; confirmation restarted',
   'log.countdownStarted': 'Claude has been idle for {idle|minutes}; will {action|action} in {countdown|minutes}',
@@ -251,6 +255,10 @@ const TH: Record<MessageCode, string> = {
   'log.idleProcesses': 'ยังเปิดอยู่ภายใต้ Claude แต่ไม่นับเป็นงาน: {names}',
   'log.idleNoProcesses': 'ไม่มีโปรเซสรันอยู่ภายใต้ Claude',
   'log.noSessions': 'ไม่พบ session ของ Claude ที่เปิดอยู่ เริ่มจับเวลายืนยัน',
+  'log.sessionFinished': 'แชท “{name}” ทำงานจบเมื่อ {at|time}',
+  'log.sessionGivenUp': 'แชท “{name}” จบแล้ว: {reason|text}',
+  'log.sessionResumed': 'แชท “{name}” กลับมาทำงานต่อ',
+  'log.sessionClosed': 'แชท “{name}” ถูกปิดไปแล้ว',
   'log.busyAgain': 'Claude กลับมาทำงาน จึงเริ่มจับเวลายืนยันใหม่',
   'log.unknownReset': 'ตรวจสถานะไม่ได้ จึงเริ่มจับเวลายืนยันใหม่',
   'log.countdownStarted': 'Claude ว่างครบ {idle|minutes} แล้ว จะ{action|action}ในอีก {countdown|minutes}',
@@ -477,6 +485,8 @@ function formatValue(lang: Language, value: string | number | undefined, type: s
       return ACTION_ING[lang][value as ActionKind] ?? String(value);
     case 'what':
       return translate(lang, `what.${String(value)}`, params);
+    case 'text': // another text, which shares these params
+      return translate(lang, String(value), params);
     default:
       return String(value);
   }

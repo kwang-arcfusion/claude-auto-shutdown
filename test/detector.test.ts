@@ -717,3 +717,25 @@ test('a /loop run that did not come because the PC slept, or the usage limit was
   assert.equal((await poll(limited, 4 * 60 + 20)).verdict, 'scheduled');
   assert.equal((await poll(limited, 100)).verdict, 'stopped');
 });
+
+test('processes are inspected next to a busy session when the end of a watched one must be certain', async () => {
+  const now = Date.now();
+  const dir = claudeDir([
+    { pid: 11, sessionId: 'a', status: 'busy', procStart: '5000', statusUpdatedAt: now },
+    { pid: 12, sessionId: 'b', status: 'idle', procStart: '5000', statusUpdatedAt: now - 60 * MIN },
+  ]);
+  const snap = new FakeSnapshotter(() => [claudeProc(11), claudeProc(12), child(20, 12, 'bash.exe', BASH_TOOL), child(21, 20, 'node.exe', 'node test.js')]);
+  const d = detector(dir, snap, [11, 12]);
+  const verdictOf = async (confirmEnd: string[], skipProcesses = false) => {
+    const r = await d.detect(settings, { confirmEnd: new Set(confirmEnd), skipProcesses });
+    assert.equal(r.aggregate, 'busy');
+    const b = r.sessions.find((s) => s.sessionId === 'b')!;
+    return [b.verdict, b.processesChecked];
+  };
+  assert.deepEqual(await verdictOf([]), ['idle', false]);
+  assert.deepEqual(await verdictOf(['a']), ['idle', false]); // a is clearly at work
+  assert.deepEqual(await verdictOf(['b'], true), ['idle', false]); // files only: asked not to look
+  assert.equal(snap.calls, 0);
+  assert.deepEqual(await verdictOf(['b']), ['tool', true]);
+  assert.ok(snap.calls > 0);
+});

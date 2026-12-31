@@ -1,6 +1,6 @@
 import { msg, type Message, type MessageCode, type MessageParams } from '../shared/i18n';
 import { DEFAULT_SETTINGS, sanitizeSettings } from '../shared/settings';
-import type { AppState, DetectionResult, LogEntry, LogLevel, Phase, Settings } from '../shared/types';
+import type { AppState, DetectionResult, LogEntry, LogLevel, Phase, SessionInfo, Settings } from '../shared/types';
 
 export interface ActionResult {
   ok: boolean;
@@ -10,8 +10,11 @@ export interface ActionResult {
 
 export interface ControllerDeps {
   now(): number;
-  /** thorough = inspect processes when needed; false = files only (display while disarmed). */
-  detect(settings: Settings, thorough: boolean): Promise<DetectionResult>;
+  /**
+   * thorough = inspect processes when needed; false = files only (display while disarmed).
+   * `working`: ids of the sessions last seen working, whose end goes into the log.
+   */
+  detect(settings: Settings, thorough: boolean, working: ReadonlySet<string>): Promise<DetectionResult>;
   runAction(settings: Settings, dryRun: boolean): Promise<ActionResult>;
   describeAction(settings: Settings): string;
   /** Seconds since the last mouse or keyboard input (Electron powerMonitor). */
@@ -41,6 +44,9 @@ const DEFAULT_MAX_TICK_GAP_MS = 5_000;
 const sameMessage = (a: Message | null, b: Message | null): boolean =>
   a === b || (a !== null && b !== null && a.code === b.code && JSON.stringify(a.params ?? {}) === JSON.stringify(b.params ?? {}));
 
+/** What a chat is called in the log: its title, else its folder, else the start of its id. */
+const chatName = (s: SessionInfo): string => s.name || s.cwd.split(/[\\/]/).filter(Boolean).pop() || s.sessionId.slice(0, 8);
+
 /**
  * The arm → monitor → countdown → act state machine. It owns no timers: the host
  * calls poll() every poll interval and tick() every second.
@@ -61,6 +67,9 @@ export class Controller {
   private inFlight: { promise: Promise<DetectionResult>; thorough: boolean } | null = null;
   private finalCheckRunning: Promise<void> | null = null;
   private finalCheckFailures = 0;
+  /** While watching: sessions at work (when last seen so), and those whose end is in the log (since when). */
+  private readonly working = new Map<string, { name: string; seenAt: number }>();
+  private readonly finished = new Map<string, number>();
 
   constructor(
     private readonly deps: ControllerDeps,
@@ -116,6 +125,8 @@ export class Controller {
     this.armedAt = this.deps.now();
     this.idleSince = null;
     this.finalCheckFailures = 0;
+    this.working.clear();
+    this.finished.clear();
     this.deps.setPreventSleep(this.settings.preventSleepWhileArmed);
     const s = this.settings;
     this.addLog('info', this.effectiveDryRun ? 'log.armedDryRun' : 'log.armed', {
@@ -254,7 +265,7 @@ export class Controller {
     const run = async (): Promise<DetectionResult> => {
       if (current) await current.promise; // never rejects
       try {
-        return await this.deps.detect(this.settings, thorough);
+        return await this.deps.detect(this.settings, thorough, new Set(this.working.keys()));
       } catch (error) {
         return {
           at: this.deps.now(),
@@ -285,6 +296,7 @@ export class Controller {
     // A files-only result cannot prove Claude is idle (background commands were not checked),
     // e.g. one started while disarmed and finished just after arming. It only counts when busy.
     if (result.partial && result.aggregate !== 'busy' && this.phase !== 'disarmed') return;
+    if (this.phase !== 'disarmed') this.logSessions(result);
     const now = this.deps.now();
     if (this.phase === 'monitoring') {
       if (result.aggregate === 'idle') {
@@ -307,6 +319,42 @@ export class Controller {
       this.backToMonitoring('log.countdownCancelledBusy');
     }
     // 'unknown' during the countdown keeps counting: the final check before acting must still pass.
+  }
+
+  /** Logs which chat finished when, and which went on after that. */
+  private logSessions(result: DetectionResult): void {
+    if (result.partial) return;
+    const open = new Set(result.sessions.map((s) => s.sessionId));
+    const atWork = new Set(result.sessions.filter((s) => s.blocksShutdown).map((s) => s.sessionId));
+    for (const s of result.sessions) {
+      const name = chatName(s);
+      if (atWork.has(s.sessionId)) {
+        // A server it left behind can count again for a while (its quiet time is measured anew);
+        // only activity of its own means that the chat went on.
+        const endedAt = this.finished.get(s.sessionId);
+        if (endedAt !== undefined && (s.lastActivityAt ?? 0) <= endedAt) continue;
+        this.working.set(s.sessionId, { name, seenAt: result.at });
+        if (this.finished.delete(s.sessionId)) this.addLog('info', 'log.sessionResumed', { name });
+        continue;
+      }
+      const before = this.working.get(s.sessionId);
+      if (!before || !s.processesChecked) continue; // files alone cannot tell that it is over
+      this.working.delete(s.sessionId);
+      this.finished.set(s.sessionId, result.at);
+      if (s.verdict === 'idle') {
+        // Its last activity ended the turn, unless it only waited for a command that is now gone.
+        const at = s.lastActivityAt !== null && s.lastActivityAt >= before.seenAt ? Math.min(s.lastActivityAt, this.deps.now()) : this.deps.now();
+        this.addLog('info', 'log.sessionFinished', { name, at });
+      } else {
+        this.addLog('info', 'log.sessionGivenUp', { ...s.reason.params, name, reason: s.reason.code });
+      }
+    }
+    if (result.error) return; // the list may be incomplete
+    for (const [id, { name }] of this.working) {
+      if (open.has(id)) continue;
+      this.working.delete(id);
+      this.addLog('info', 'log.sessionClosed', { name });
+    }
   }
 
   private startCountdown(now: number): void {

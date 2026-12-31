@@ -11,9 +11,9 @@ import { ClaudeDetector } from '../src/main/detector/claude';
 import type { ProcInfo, ProcessSnapshot } from '../src/main/detector/processes';
 import { projectSlug } from '../src/main/detector/transcript';
 import { msToFiletime } from '../src/main/detector/tree';
-import { render } from '../src/shared/i18n';
+import { render, renderEntry } from '../src/shared/i18n';
 import { DEFAULT_SETTINGS } from '../src/shared/settings';
-import type { Phase, Settings } from '../src/shared/types';
+import type { LogEntry, Phase, Settings } from '../src/shared/types';
 
 const SEC = 1_000;
 const MIN = 60 * SEC;
@@ -65,6 +65,7 @@ class Night {
   userIdleSec = 8 * 3600;
   snapshotFails = false;
   readonly actions: number[] = [];
+  readonly log: LogEntry[] = [];
   readonly transitions: Array<{ at: number; phase: Phase }> = [];
   readonly controller: Controller;
   private readonly dir = mkdtempSync(path.join(os.tmpdir(), 'cas-night-'));
@@ -100,7 +101,7 @@ class Night {
       {
         now: () => this.now,
         // Same wiring as main.ts: thorough checks inspect processes, the rest read files only.
-        detect: (settings, thorough) => detector.detect(settings, { skipProcesses: !thorough }),
+        detect: (settings, thorough, working) => detector.detect(settings, { skipProcesses: !thorough, confirmEnd: working }),
         runAction: async () => {
           this.actions.push(this.now);
           return { ok: true, command: 'shutdown /s /f /t 0' };
@@ -110,7 +111,7 @@ class Night {
         setPreventSleep: () => {},
         notify: () => {},
         saveSettings: () => {},
-        persistLog: () => {},
+        persistLog: (entry) => this.log.push(entry),
         onChange: () => {},
         defaultClaudeDir: this.dir,
       },
@@ -479,6 +480,11 @@ class Night {
   expectNoCountdownBefore(hhmm: string): void {
     const early = this.transitions.find((t) => t.phase === 'countdown' && t.at < T(hhmm));
     assert.equal(early, undefined, `countdown started too early, at ${early ? clock(early.at) : ''}`);
+  }
+
+  /** What the log says about single chats, with the time of each entry. */
+  chatLog(): string[] {
+    return this.log.filter((e) => e.code?.startsWith('log.session')).map((e) => `${clock(e.at).slice(0, 5)} ${renderEntry('en', e)}`);
   }
 
   countdownStarts(): string[] {
@@ -1178,4 +1184,66 @@ test('a background command this app cannot find (Claude Code changed its shells)
   await night.run();
   night.expectNoCountdownBefore('02:05');
   night.expectShutdownBetween('02:25', '02:27');
+});
+
+// ---- the log: which chat finished when ------------------------------------------------------
+
+test('the log says when each chat finished, also while another one is still working', async () => {
+  const night = new Night();
+  night
+    .at('23:00', () => {
+      start(night, 100, 'short');
+      start(night, 200, 'tests');
+      start(night, 300, 'long');
+      start(night, 500, 'server');
+      night.open(400, 'untouched'); // did nothing tonight: not in the log
+    })
+    .working(100, '23:00', '23:40')
+    .at('23:40', () => night.reply(100))
+    .at('23:10', () => {
+      night.pipedBackgroundStart(200, 'node smoke-test.js', 0);
+      night.reply(200); // its turn is over, but its test goes on without a sound
+    })
+    .at('01:20', () => night.backgroundEnd(200))
+    .at('23:12', () => {
+      night.pipedBackgroundStart(500, 'node server.js', 0, { listening: true });
+      night.reply(500);
+    })
+    .working(300, '23:00', '02:00')
+    .at('02:00', () => night.reply(300));
+  await night.run();
+  assert.deepEqual(night.chatLog(), [
+    '23:32 Chat “server” is over: Only a server or detached program is left, idle for 20 min (bash.exe, node.exe)',
+    '23:40 Chat “short” finished at 23:40',
+    '01:20 Chat “tests” finished at 01:20',
+    '02:00 Chat “long” finished at 02:00',
+  ]);
+  // The quiet server counts for 20 more minutes once nothing else is going on.
+  night.expectShutdownBetween('02:50', '02:52');
+});
+
+test('the log tells a chat that was given up, one that went on and one that was closed from a finished one', async () => {
+  const night = new Night({}, '2.1.358');
+  night
+    .at('23:00', () => {
+      start(night, 100, 'asks');
+      start(night, 200, 'again');
+      start(night, 300, 'closed');
+    })
+    .working(100, '23:00', '23:30')
+    .at('23:30', () => night.promptWaiting(100, 'permission prompt'))
+    .at('23:20', () => night.reply(200))
+    .at('00:10', () => night.prompt(200))
+    .working(200, '00:10', '01:00')
+    .at('01:00', () => night.reply(200))
+    .working(300, '23:00', '23:50')
+    .at('23:50', () => night.crash(300));
+  await night.run();
+  assert.deepEqual(night.chatLog(), [
+    '23:20 Chat “again” finished at 23:20',
+    '23:35 Chat “asks” is over: Waited over 5 min for you to allow Bash, so it counts as finished',
+    '23:50 Chat “closed” was closed',
+    '00:10 Chat “again” is working again',
+    '01:00 Chat “again” finished at 01:00',
+  ]);
 });

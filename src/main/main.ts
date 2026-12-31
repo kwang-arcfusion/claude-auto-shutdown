@@ -148,7 +148,8 @@ function main(): void {
   const controller: Controller = new Controller(
     {
       now: Date.now,
-      detect: (settings, thorough) => detector.detect(settings, { skipProcesses: !thorough, activeSince: resumedAt ?? undefined }),
+      detect: (settings, thorough, working) =>
+        detector.detect(settings, { skipProcesses: !thorough, activeSince: resumedAt ?? undefined, confirmEnd: working }),
       runAction: async (settings, dryRun) => {
         const command = buildActionCommand(settings.action, settings.forceCloseApps);
         if (dryRun) return { ok: true, command: command.display };

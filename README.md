@@ -45,6 +45,8 @@ Every case, the test that covers it, and the known limits are listed in [docs/de
 
 ## Log
 
+While watching, the log also says when each chat finished, by its title: which one ended, which counts as finished and why (an unanswered prompt, a weekly limit), which went on after that, and which was closed. A chat that was already done when you started watching is not listed.
+
 The log is stored in SQLite at `%APPDATA%\Claude Auto Shutdown\logs.sqlite` and kept for 7 days. Older entries are deleted when the app starts and every hour after that.
 
 The table is `events`, with the columns `id, at, level, message, code, params`. `code` and `params` let the window show each entry in the selected language. `message` holds an English copy for reading the file directly.

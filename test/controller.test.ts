@@ -401,3 +401,60 @@ test('with the window closed the app stays in the tray while watching, or always
   foreground.controller.cancel();
   assert.equal(foreground.controller.keepsRunningWithoutWindow(), false);
 });
+
+test('the log names each chat that finished, with the time its work ended', async () => {
+  let now = 1_000_000_000;
+  let sessions: SessionInfo[] = [];
+  let error: ReturnType<typeof msg> | null = null;
+  const asked: string[][] = [];
+  const h = harness();
+  const { deps } = h.controller as unknown as { deps: ControllerDeps };
+  deps.now = () => now;
+  deps.detect = async (_settings, thorough, working) => {
+    asked.push([...working]);
+    const aggregate = sessions.some((s) => s.blocksShutdown) ? 'busy' : error ? 'unknown' : 'idle';
+    return { at: now, aggregate, sessions, error, claudeDir: '', usedProcessSnapshot: true, durationMs: 0, ...(thorough ? {} : { partial: true }) };
+  };
+  const work = (sessionId: string, more: Partial<SessionInfo> = {}): SessionInfo => ({ ...busySession(now), sessionId, name: sessionId, ...more });
+  const over = (sessionId: string, more: Partial<SessionInfo> = {}): SessionInfo =>
+    work(sessionId, { verdict: 'idle', blocksShutdown: false, reason: msg('reason.idle'), processesChecked: true, ...more });
+  const poll = async (next: SessionInfo[], failed: typeof error = null): Promise<string[]> => {
+    now += 30_000;
+    sessions = next;
+    error = failed;
+    const before = h.log.length;
+    await h.controller.poll();
+    return h.log.slice(before).filter((e) => e.code?.startsWith('log.session')).map((e) => renderEntry('en', e));
+  };
+  const hhmm = (ms: number): string => new Date(ms).toTimeString().slice(0, 5);
+
+  // Not watching: nothing is logged.
+  await poll([work('a')]);
+  assert.deepEqual(await poll([over('a')]), []);
+
+  h.controller.arm();
+  assert.deepEqual(await poll([over('old'), work('a'), work('b', { name: '', cwd: 'C:\\work\\shop' }), work('c')]), []);
+  assert.deepEqual(asked.at(-1), []);
+  // Files alone say that a is over: not certain yet.
+  assert.deepEqual(await poll([over('a', { processesChecked: false }), work('b'), work('c')]), []);
+  assert.deepEqual(asked.at(-1), ['a', 'b', 'c']);
+  // The turn ended 10 minutes after a was last seen (a slow check): that time is given, not this one.
+  const endedAt = now + 10 * MIN;
+  now += 20 * MIN;
+  assert.deepEqual(await poll([over('a', { lastActivityAt: endedAt }), work('b', { name: '', cwd: 'C:\\work\\shop' }), work('c')]), [`Chat “a” finished at ${hhmm(endedAt)}`]);
+  // A failed check may miss sessions: none of them counts as closed.
+  assert.deepEqual(await poll([], msg('error.snapshot', { detail: 'x' })), []);
+  // Only a command was left, and it is gone: the last activity is old, so the time is now.
+  assert.deepEqual(await poll([over('a'), over('b', { name: '', cwd: 'C:\\work\\shop', lastActivityAt: now - 60 * MIN }), work('c')]), [`Chat “shop” finished at ${hhmm(now)}`]);
+  const limit = over('c', { verdict: 'stopped', reason: msg('reason.stoppedByError', { detail: 'weekly limit' }) });
+  assert.deepEqual(await poll([over('a'), limit]), ['Chat “c” is over: Stopped by an error: weekly limit']);
+  assert.deepEqual(await poll([over('a'), limit]), []); // once
+  assert.deepEqual(await poll([work('a', { verdict: 'tool', lastActivityAt: endedAt })]), []); // only a server it left behind
+  assert.deepEqual(await poll([work('a')]), ['Chat “a” is working again']);
+  assert.deepEqual(await poll([]), ['Chat “a” was closed']);
+
+  // Watching again starts afresh.
+  h.controller.cancel();
+  h.controller.arm();
+  assert.deepEqual(await poll([work('a')]), []);
+});

@@ -91,6 +91,11 @@ export interface DetectOptions {
    * not silence (Claude was frozen too).
    */
   activeSince?: number;
+  /**
+   * Sessions whose end must be certain (it goes into the log): when the files say that one of these
+   * may be over, processes are inspected even if another session is clearly busy.
+   */
+  confirmEnd?: ReadonlySet<string>;
 }
 
 export interface ClaudeDetectorOptions {
@@ -269,7 +274,9 @@ export class ClaudeDetector implements Detector {
     const clearlyBusy = cheap.some((e) => e.blocksShutdown && !e.needsProcessCheck);
     const cheapInfos = (): SessionInfo[] => live.map((f, i) => toInfo(f, activity[i]!, cheap[i]!, null));
 
-    if (!detectOptions.forceSnapshot && (clearlyBusy || live.length === 0)) return report(cheapInfos(), false);
+    const confirm = cheap.some((e, i) => (e.needsProcessCheck || !e.blocksShutdown) && detectOptions.confirmEnd?.has(live[i]!.sessionId));
+    const filesSuffice = live.length === 0 || (clearlyBusy && (!confirm || detectOptions.skipProcesses));
+    if (!detectOptions.forceSnapshot && filesSuffice) return report(cheapInfos(), false);
     if (detectOptions.skipProcesses && !detectOptions.forceSnapshot) {
       // Display-only check: no PowerShell, so an idle verdict here is unverified.
       return { ...report(cheapInfos(), false), partial: true };

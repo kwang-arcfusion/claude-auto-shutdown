@@ -50,6 +50,10 @@ test('placeholders are filled and formatted per language', () => {
   assert.equal(render('en', msg('reason.waiting', { what: 'permission', tool: 'Bash' })), 'Waiting for you to allow Bash');
   assert.equal(render('th', msg('reason.waiting', { what: 'permission', tool: 'Bash' })), 'รอผู้ใช้อนุญาตให้ใช้ Bash');
   assert.equal(render('en', msg('reason.waiting', { what: 'other', value: 'mystery' })), 'Waiting for you to respond (mystery)');
+  // A whole text inside another one shares its params too.
+  const givenUp = msg('log.sessionGivenUp', { name: 'Shop {name}', reason: 'reason.waitedTooLong', what: 'permission', tool: 'Bash', ms: 300_000 });
+  assert.match(render('en', givenUp), /^Chat “Shop \{name\}” is over: .*Bash/);
+  assert.match(render('th', givenUp), /^แชท “Shop \{name\}” จบแล้ว: .*Bash/);
   // An endless quiet time survives JSON (Infinity becomes null) as "a long time".
   const quiet = JSON.parse(JSON.stringify(msg('reason.quietFinished', { ms: Number.POSITIVE_INFINITY })));
   assert.equal(render('en', quiet), 'No activity for a long time, so it counts as finished');
